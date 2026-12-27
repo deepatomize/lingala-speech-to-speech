@@ -217,6 +217,7 @@ def create_app(
     rate_limit_per_hour: int | None = None,
     max_audio_mb: float | None = None,
     warmup_on_start: bool | None = None,
+    async_warmup_on_start: bool | None = None,
     max_concurrent_inference: int | None = None,
     trust_proxy_headers: bool | None = None,
     enable_docs: bool | None = None,
@@ -236,6 +237,11 @@ def create_app(
         warmup_on_start
         if warmup_on_start is not None
         else os.environ.get("PIPELINE_WARMUP", "false").lower() in ("1", "true", "yes")
+    )
+    do_async_warmup = (
+        async_warmup_on_start
+        if async_warmup_on_start is not None
+        else os.environ.get("PIPELINE_ASYNC_WARMUP", "false").lower() in ("1", "true", "yes")
     )
     trust_proxy = (
         trust_proxy_headers
@@ -298,6 +304,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         service.startup(do_warmup=do_warmup)
+        if do_async_warmup and not do_warmup:
+            service.start_background_warmup()
         if sync_mgr is not None:
             sync_mgr.start()
         try:

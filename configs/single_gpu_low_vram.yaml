@@ -37,12 +37,13 @@ translator:
 llm:
   backend: ollama
   model: qwen2.5:3b-instruct #qwen3.5:9b
-  api_base: http://localhost:11434
+  api_base: http://127.0.0.1:11434
   max_new_tokens: 200
   temperature: 0.2
   num_ctx: 3072
   stream: true
-  keep_alive: 10m
+  keep_alive: 15m
+  timeout_seconds: 150.0
   think: false
 
 agent:

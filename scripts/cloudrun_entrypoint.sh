@@ -43,12 +43,13 @@ if command -v ollama >/dev/null 2>&1; then
   export OLLAMA_HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
   export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-15m}"
   export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-2}"
+  export OLLAMA_LOAD_TIMEOUT="${OLLAMA_LOAD_TIMEOUT:-5m}"
 
   echo "[entrypoint] Starting local Ollama server (models cache: ${OLLAMA_MODELS})..."
   ollama serve >/tmp/ollama.log 2>&1 &
 
-  # Attendre que Ollama réponde localement (max 25s)
-  for _ in $(seq 1 25); do
+  # Attendre que Ollama réponde localement (max 30s)
+  for _ in $(seq 1 30); do
     if curl -fsS "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
       break
     fi

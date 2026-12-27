@@ -1,14 +1,57 @@
 from __future__ import annotations
 
 import gc
+import http.client
 import json
+import logging
 import os
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Protocol
 
 from .config import LLMConfig, resolve_device
+
+logger = logging.getLogger(__name__)
+
+_TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _env_flag_false(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("0", "false", "no")
+
+
+def _effective_ollama_timeout(cfg: LLMConfig) -> float:
+    raw = os.environ.get("OLLAMA_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            return max(10.0, float(raw))
+        except ValueError:
+            pass
+    return max(10.0, float(cfg.timeout_seconds))
+
+
+def _ollama_max_retries() -> int:
+    raw = os.environ.get("OLLAMA_MAX_RETRIES", "2").strip()
+    try:
+        return max(0, min(4, int(raw)))
+    except ValueError:
+        return 2
+
+
+def _wait_ollama_ready(api_base: str, max_wait_s: float = 12.0) -> None:
+    tags_url = f"{api_base.rstrip('/')}/api/tags"
+    deadline = time.monotonic() + max_wait_s
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(tags_url, method="GET")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            pass
+        time.sleep(1.0)
 
 
 @dataclass
@@ -107,12 +150,21 @@ class OllamaLLMAdapter:
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
 
+    def _base_options(self, *, num_predict: int, num_ctx: int, temperature: float | None = None) -> dict:
+        options: dict = {"num_predict": num_predict, "num_ctx": num_ctx}
+        if temperature is not None:
+            options["temperature"] = temperature
+        if self.cfg.ollama_num_gpu is not None:
+            options["num_gpu"] = int(self.cfg.ollama_num_gpu)
+        if _env_flag_false("OLLAMA_USE_MMAP"):
+            # Évite les blocages / erreurs mmap lors du 1er chargement GGUF sur GCS FUSE.
+            options["use_mmap"] = False
+        return options
+
     def load(self) -> None:
         """Précharge le modèle dans Ollama (1 token) pour éviter le cold start sur la 1re requête."""
         url = f"{self.cfg.api_base.rstrip('/')}/api/chat"
-        options: dict = {"num_predict": 1, "num_ctx": min(self.cfg.num_ctx, 512)}
-        if self.cfg.ollama_num_gpu is not None:
-            options["num_gpu"] = int(self.cfg.ollama_num_gpu)
+        options = self._base_options(num_predict=1, num_ctx=min(self.cfg.num_ctx, 512))
         payload: dict = {
             "model": self.cfg.model,
             "messages": [{"role": "user", "content": "ok"}],
@@ -129,47 +181,17 @@ class OllamaLLMAdapter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
+            with urllib.request.urlopen(req, timeout=_effective_ollama_timeout(self.cfg)) as resp:
                 resp.read()
-        except Exception:
+        except Exception as exc:
             # Si Ollama est inaccessible pendant un warmup non critique, le vrai appel remontera l'erreur.
+            logger.warning("Warmup Ollama ignoré (%s): %s", self.cfg.model, exc)
             return None
 
     def unload(self) -> None:
         return None
 
-    def generate(
-        self,
-        user_prompt: str,
-        system_prompt: str | None = None,
-        history: list[dict[str, str]] | None = None,
-    ) -> LLMResult:
-        sys_prompt = system_prompt or self.cfg.system_prompt
-        url = f"{self.cfg.api_base.rstrip('/')}/api/chat"
-        options: dict = {
-            "temperature": self.cfg.temperature,
-            "num_predict": self.cfg.max_new_tokens,
-            "num_ctx": self.cfg.num_ctx,
-        }
-        if self.cfg.ollama_num_gpu is not None:
-            options["num_gpu"] = int(self.cfg.ollama_num_gpu)
-        payload = {
-            "model": self.cfg.model,
-            "messages": _build_chat_messages(sys_prompt, user_prompt, history=history),
-            "stream": self.cfg.stream,
-            "keep_alive": self.cfg.keep_alive,
-            "options": options,
-        }
-        if self.cfg.think is not None:
-            payload["think"] = bool(self.cfg.think)
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
+    def _call_once(self, req: urllib.request.Request, timeout_s: float) -> LLMResult:
         t0 = time.perf_counter()
         ttft_ms: float | None = None
         prompt_tokens: int | None = None
@@ -177,11 +199,13 @@ class OllamaLLMAdapter:
 
         if self.cfg.stream:
             chunks: list[str] = []
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 for raw_line in resp:
                     if not raw_line.strip():
                         continue
                     event = json.loads(raw_line.decode("utf-8"))
+                    if event.get("error"):
+                        raise RuntimeError(f"Ollama error: {event['error']}")
                     piece = (event.get("message") or {}).get("content") or ""
                     if piece:
                         if ttft_ms is None:
@@ -193,8 +217,10 @@ class OllamaLLMAdapter:
                         break
             text = "".join(chunks).strip()
         else:
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            if data.get("error"):
+                raise RuntimeError(f"Ollama error: {data['error']}")
             text = ((data.get("message") or {}).get("content") or "").strip()
             prompt_tokens = data.get("prompt_eval_count")
             completion_tokens = data.get("eval_count")
@@ -208,6 +234,97 @@ class OllamaLLMAdapter:
             completion_tokens=completion_tokens,
             backend=f"ollama:{self.cfg.model}",
         )
+
+    def generate(
+        self,
+        user_prompt: str,
+        system_prompt: str | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> LLMResult:
+        sys_prompt = system_prompt or self.cfg.system_prompt
+        url = f"{self.cfg.api_base.rstrip('/')}/api/chat"
+        options = self._base_options(
+            num_predict=self.cfg.max_new_tokens,
+            num_ctx=self.cfg.num_ctx,
+            temperature=self.cfg.temperature,
+        )
+        payload = {
+            "model": self.cfg.model,
+            "messages": _build_chat_messages(sys_prompt, user_prompt, history=history),
+            "stream": self.cfg.stream,
+            "keep_alive": self.cfg.keep_alive,
+            "options": options,
+        }
+        if self.cfg.think is not None:
+            payload["think"] = bool(self.cfg.think)
+        body = json.dumps(payload).encode("utf-8")
+        timeout_s = _effective_ollama_timeout(self.cfg)
+        max_retries = _ollama_max_retries()
+
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                return self._call_once(req, timeout_s=timeout_s)
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                last_exc = exc
+                if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= max_retries:
+                    logger.error(
+                        "Ollama HTTP %s (%s, tentative %d/%d): %s",
+                        exc.code,
+                        self.cfg.model,
+                        attempt + 1,
+                        max_retries + 1,
+                        err_body,
+                    )
+                    raise
+                delay = 2.0 * (attempt + 1)
+                logger.warning(
+                    "Ollama cold-start HTTP %s (%s, tentative %d/%d) — nouvel essai dans %.0fs : %s",
+                    exc.code,
+                    self.cfg.model,
+                    attempt + 1,
+                    max_retries + 1,
+                    delay,
+                    err_body,
+                )
+                time.sleep(delay)
+                _wait_ollama_ready(self.cfg.api_base, max_wait_s=12.0)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+                last_exc = exc
+                if attempt >= max_retries:
+                    logger.error(
+                        "Ollama échec réseau/timeout (%s, tentative %d/%d): %s",
+                        self.cfg.model,
+                        attempt + 1,
+                        max_retries + 1,
+                        exc,
+                    )
+                    raise
+                delay = 2.0 * (attempt + 1)
+                logger.warning(
+                    "Ollama cold-start transitoire (%s, tentative %d/%d) — nouvel essai dans %.0fs : %s",
+                    self.cfg.model,
+                    attempt + 1,
+                    max_retries + 1,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+                _wait_ollama_ready(self.cfg.api_base, max_wait_s=12.0)
+
+        assert last_exc is not None
+        raise last_exc
 
 
 class OpenAICompatLLMAdapter:

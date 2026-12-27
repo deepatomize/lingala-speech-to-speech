@@ -689,6 +689,79 @@ class TestFastAPIBackend(unittest.TestCase):
             self.assertIn("audio/wav", audio_resp.headers.get("content-type", ""))
             self.assertIn("inline", audio_resp.headers.get("content-disposition", ""))
 
+    def test_ollama_cold_start_retry_and_use_mmap(self) -> None:
+        import io
+        import json as _json
+        import os as _os
+        import urllib.error
+        from unittest.mock import patch
+
+        from pipeline.config import LLMConfig
+        from pipeline.llm import OllamaLLMAdapter
+
+        cfg = LLMConfig(
+            backend="ollama",
+            model="qwen2.5:3b-instruct",
+            api_base="http://127.0.0.1:11434",
+            stream=False,
+            timeout_seconds=150.0,
+        )
+        adapter = OllamaLLMAdapter(cfg)
+        calls: list[dict] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            if req.full_url.endswith("/api/tags"):
+                return _FakeResp(b'{"models":[]}')
+            payload = _json.loads(req.data.decode("utf-8"))
+            calls.append({"payload": payload, "timeout": timeout})
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "Internal Server Error", {}, io.BytesIO(b'{"error":"loading model"}')
+                )
+            return _FakeResp(
+                _json.dumps({"message": {"content": "Mbote"}, "prompt_eval_count": 5, "eval_count": 2}).encode("utf-8")
+            )
+
+        with (
+            patch.dict(_os.environ, {"OLLAMA_USE_MMAP": "false", "OLLAMA_MAX_RETRIES": "2"}, clear=False),
+            patch("pipeline.llm.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("pipeline.llm.time.sleep", return_value=None),
+        ):
+            res = adapter.generate("Hello")
+
+        self.assertEqual(res.text, "Mbote")
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[0]["payload"]["options"].get("use_mmap"), False)
+        self.assertEqual(calls[0]["timeout"], 150.0)
+
+    def test_async_background_warmup_non_blocking(self) -> None:
+        app_async = create_app(
+            config_path=ROOT / "configs" / "mock_dryrun.yaml",
+            db_path=self.tmp_dir / "async_warmup.db",
+            audio_out_dir=self.tmp_dir / "audio_async",
+            warmup_on_start=False,
+            async_warmup_on_start=True,
+        )
+        with TestClient(app_async) as tc:
+            h = tc.get("/api/health")
+            self.assertEqual(h.status_code, 200)
+            self.assertTrue(h.json()["ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

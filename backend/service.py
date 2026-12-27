@@ -79,6 +79,46 @@ class PipelineService:
                 self.warmup_ms = self.pipe.warmup()
         self.ready = True
 
+    def start_background_warmup(self) -> None:
+        """Préchauffe Ollama, NLLB et TTS en tâche de fond sans bloquer /api/health ni la sonde Cloud Run."""
+        if self.cfg.low_vram_sequential:
+            return
+
+        def _worker() -> None:
+            timings: dict[str, float] = {}
+            # 1) LLM (Ollama) en premier : le plus long à froid depuis GCS FUSE, sans bloquer _gpu_lock
+            try:
+                t0 = time.perf_counter()
+                self.pipe.llm.load()
+                timings["llm_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            except Exception as exc:
+                logger.warning("Préchauffage LLM ignoré : %s", exc)
+
+            # 2) Traducteur NLLB (verrou GPU court, idempotent si déjà chargé par une requête)
+            if self.cfg.mode == "pivot":
+                try:
+                    t0 = time.perf_counter()
+                    with self._gpu_lock:
+                        self.pipe.translator.load()
+                    timings["translator_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                except Exception as exc:
+                    logger.warning("Préchauffage traducteur ignoré : %s", exc)
+
+            # 3) Synthèse vocale TTS ONNX CPU
+            try:
+                t0 = time.perf_counter()
+                with self._tts_lock:
+                    self.pipe.tts.load()
+                timings["tts_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            except Exception as exc:
+                logger.warning("Préchauffage TTS ignoré : %s", exc)
+
+            if timings:
+                self.warmup_ms.update(timings)
+                logger.info("Préchauffage arrière-plan terminé : %s", timings)
+
+        threading.Thread(target=_worker, name="deepatomize-warmup", daemon=True).start()
+
     def shutdown(self) -> None:
         with self._gpu_lock, self._tts_lock:
             self.pipe.unload_all()

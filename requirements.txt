@@ -1,0 +1,17 @@
+# Cœur léger + API FastAPI (fonctionne même pour dry-run / Ollama / ONNX TTS sans PyTorch)
+numpy>=1.24
+PyYAML>=6.0
+fastapi>=0.115
+uvicorn>=0.32
+python-multipart>=0.0.12
+ddgs>=7.0
+onnxruntime>=1.20
+
+# Décommenter selon votre profil matériel (Kaggle / GPU / CPU local) :
+# torch>=2.2
+# transformers>=4.45
+# ctranslate2>=4.5
+# faster-whisper>=1.1
+# datasets>=2.19
+# soundfile>=0.12
+# bitsandbytes>=0.43  # optionnel, mode 4-bit CUDA

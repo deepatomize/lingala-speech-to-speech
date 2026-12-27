@@ -1,0 +1,51 @@
+# Secrets & environnement (NE JAMAIS commiter .env)
+.env
+.env.*
+!.env.example
+GEMINI.md
+docs/EVOLUTION.md
+
+# Environnement Python & caches
+env/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Poids de modèles & artefacts volumineux
+models/
+*.bin
+*.safetensors
+*.onnx
+*.pt
+
+# Données générées, bases locales & sorties audio/benchmark
+data/outputs/
+data/contributions/
+data/app.db
+data/app.db-wal
+data/app.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+results/
+others/
+finetuning/data/
+finetuning/runs/
+finetuning/results/**/wavs/
+finetuning/results/**/*_pairs.jsonl
+*.wav
+*.mp3
+*.webm
+*.ogg
+*.m4a
+data/app.db-wal
+data/app.db-shm
+
+# Frontend éventuel
+frontend/node_modules/
+frontend/dist/

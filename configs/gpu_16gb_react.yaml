@@ -1,0 +1,77 @@
+name: gpu_16gb_react_en
+mode: pivot
+warmup: true
+save_audio: true
+low_vram_sequential: true
+translate_display: true
+
+# Profil recommandé 12–16 Go+ VRAM avec ReAct plus fiable (pivot anglais lin_Latn <-> eng_Latn)
+# Répartition VRAM indicative (hors pic de batch) :
+#   - ASR Sunbird faster-whisper (int8_float16) : ~1.5 Go
+#   - NLLB-200 distilled 600M CT2 (int8_float16): ~0.8–1.0 Go
+#   - LLM Ollama qwen3.5:9b (Q4, ctx=4096)      : ~6.0–7.0 Go
+#   - TTS UBC-NLP/Simba-TTS-lin (ONNX CPU, 0 PyTorch): 0 Go VRAM
+
+asr:
+  backend: faster_whisper
+  model_path: models/sunflowers-ct2-int8
+  language: ln
+  device: cuda
+  device_index: 0
+  compute_type: int8_float16
+  beam_size: 3
+  vad_filter: true
+  vad_speech_pad_ms: 400
+  vad_min_silence_duration_ms: 500
+  vad_threshold: 0.35
+  condition_on_previous_text: false
+  without_timestamps: true
+
+translator:
+  backend: nllb_ct2
+  model_path: models/nllb-ft-v1-ct2-int8
+  src_lang: lin_Latn
+  tgt_lang: eng_Latn
+  device: cuda
+  device_index: 0
+  compute_type: int8_float16
+  beam_size: 3
+  max_decoding_length: 180
+  fix_mistral_regex: false
+
+llm:
+  backend: ollama
+  model: qwen3.5:9b
+  api_base: http://localhost:11434
+  max_new_tokens: 260
+  temperature: 0.15
+  num_ctx: 4096
+  stream: true
+  keep_alive: 15m
+  think: false  # Crucial sur Qwen3/3.5 pour éviter la sur-latence sur QA/ReAct
+
+agent:
+  mode: auto  # off | auto (ReAct uniquement pour web/calcul complexe) | react
+  max_react_steps: 3
+  enable_web_search: true
+  enable_calculator: true
+  web_max_results: 3
+  default_timezone: Africa/Kinshasa
+  reformat_mode: auto  # Phase 2 orale (et description verbale de tableaux/graphiques)
+  auto_skip_reformat_chars: 220
+  speech_max_sentences: 3
+
+tts:
+  backend: onnx_vits
+  model_path: models/simba-tts-lin-onnx
+  device: cpu
+  cpu_threads: 4
+  sample_rate: 16000
+  max_chars: 420
+  chunk_max_chars: 180
+  chunk_pause_ms: 180
+  output_dir: data/outputs/gpu_16gb
+
+text_clean:
+  max_sentences: 3
+  max_chars: 420

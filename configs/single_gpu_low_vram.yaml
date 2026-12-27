@@ -1,0 +1,69 @@
+name: single_gpu_low_vram_en
+mode: pivot
+warmup: true
+save_audio: true
+low_vram_sequential: false
+translate_display: true
+
+# 1 seul GPU (6-12 Go VRAM) : ASR + NLLB CT2 (int8_float16), LLM via Ollama Q4, TTS sur CPU.
+
+asr:
+  backend: faster_whisper
+  model_path: models/sunflowers-ct2-int8
+  language: ln
+  device: auto
+  device_index: 0
+  compute_type: auto
+  beam_size: 1
+  vad_filter: true
+  vad_speech_pad_ms: 400
+  vad_min_silence_duration_ms: 500
+  vad_threshold: 0.35
+  condition_on_previous_text: false
+  without_timestamps: true
+
+translator:
+  backend: nllb_ct2
+  model_path: models/nllb-ft-v1-ct2-int8
+  src_lang: lin_Latn
+  tgt_lang: eng_Latn
+  device: auto
+  device_index: 0
+  compute_type: auto
+  beam_size: 3
+  max_decoding_length: 160
+  fix_mistral_regex: false
+
+llm:
+  backend: ollama
+  model: qwen2.5:3b-instruct #qwen3.5:9b
+  api_base: http://localhost:11434
+  max_new_tokens: 200
+  temperature: 0.2
+  num_ctx: 3072
+  stream: true
+  keep_alive: 10m
+  think: false
+
+agent:
+  mode: auto
+  max_react_steps: 3
+  enable_web_search: true
+  enable_calculator: true
+  reformat_mode: auto
+  auto_skip_reformat_chars: 220
+  speech_max_sentences: 3
+
+tts:
+  backend: onnx_vits
+  model_path: models/simba-tts-lin-onnx
+  device: cpu
+  cpu_threads: 4
+  sample_rate: 16000
+  max_chars: 380
+  chunk_max_chars: 160
+  output_dir: data/outputs/single_gpu
+
+text_clean:
+  max_sentences: 3
+  max_chars: 380

@@ -1,0 +1,41 @@
+name: mock_dryrun
+mode: pivot
+warmup: true
+save_audio: true
+low_vram_sequential: false
+translate_display: false
+
+asr:
+  backend: mock
+  language: ln
+  beam_size: 1
+  vad_filter: true
+
+translator:
+  backend: mock
+  src_lang: lin_Latn
+  tgt_lang: eng_Latn
+  beam_size: 1
+
+llm:
+  backend: mock
+  max_new_tokens: 220
+  simulated_latency_ms: 10
+
+agent:
+  mode: auto
+  max_react_steps: 3
+  enable_web_search: true
+  enable_calculator: true
+  reformat_mode: auto
+  speech_max_sentences: 3
+  mock_tools: true
+
+tts:
+  backend: mock
+  sample_rate: 16000
+  output_dir: data/outputs/mock
+
+text_clean:
+  max_sentences: 3
+  max_chars: 420

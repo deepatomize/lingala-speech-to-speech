@@ -1,8 +1,8 @@
 {
   "id": "lingala-sts-pipeline",
   "name": {
-    "fr": "Assistant Vocal Multi-tour (Lingala V1.3 → Fang V2)",
-    "en": "Multi-Turn Voice Assistant (Lingala V1.3 → Fang V2)"
+    "fr": "Assistant Vocal Multi-tour en Lingala (prochaine langue : Fang)",
+    "en": "Multi-Turn Lingala Voice Assistant (Next Language: Fang)"
   },
   "version": "1.3.0",
   "sprint": "Sprint 1",

@@ -473,8 +473,10 @@ class PipelineService:
                 )
             )
 
-        # 3) TTT backward (pivot -> lin) — verrou GPU court
+        # 3) TTT backward (pivot -> lin) — verrou GPU court (+ traduction de la relance contextuelle unique si présente)
         display_answer_ln = ""
+        suggested_follow_up_pivot = (qa_out.suggested_follow_up or "").strip()
+        suggested_follow_up_ln = ""
         if mode == "pivot":
             with self._gpu_lock:
                 ttt_b = self.pipe.translator.translate(
@@ -490,6 +492,16 @@ class PipelineService:
                         src_lang=pivot_lang,
                         tgt_lang=self.cfg.translator.src_lang,
                     )
+                if suggested_follow_up_pivot:
+                    try:
+                        ttt_fu = self.pipe.translator.translate(
+                            suggested_follow_up_pivot,
+                            src_lang=pivot_lang,
+                            tgt_lang=self.cfg.translator.src_lang,
+                        )
+                        suggested_follow_up_ln = (ttt_fu.text or "").strip().strip("\"'«»` ")
+                    except Exception:
+                        suggested_follow_up_ln = ""
                 if self.cfg.low_vram_sequential:
                     self.pipe.translator.unload()
 
@@ -514,6 +526,7 @@ class PipelineService:
         else:
             final_ln_text = speech_clean_pivot
             display_answer_ln = qa_out.display_answer
+            suggested_follow_up_ln = suggested_follow_up_pivot
 
         leaks = detect_source_leaks(final_ln_text, pivot_lang=pivot_lang if mode == "pivot" else "lin_Latn")
         total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
@@ -575,6 +588,8 @@ class PipelineService:
             "display_answer_ln": display_answer_ln,
             "speech_answer_pivot": speech_clean_pivot,
             "final_ln_text": final_ln_text,
+            "suggested_follow_up_pivot": suggested_follow_up_pivot,
+            "suggested_follow_up_ln": suggested_follow_up_ln,
             "source_leaks": leaks,
             "stages": stages_dicts,
             "total_latency_ms": total_ms,

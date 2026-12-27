@@ -16,6 +16,7 @@ _RE_FINAL = re.compile(r"FINAL\s*:\s*(.+)", flags=re.IGNORECASE | re.DOTALL)
 _RE_JSON_BLOCK = re.compile(r"\{.*\}", flags=re.DOTALL)
 _RE_REACT_LINE = re.compile(r"^\s*(?:THOUGHT|ACTION|OBSERVATION)\s*:\s*.*$", flags=re.IGNORECASE)
 _RE_NEED_SEARCH = re.compile(r"^\s*NEED_SEARCH\s*:\s*(.+)", flags=re.IGNORECASE)
+_RE_FOLLOW_UP = re.compile(r"(?:^|\n)\s*(?:\*{0,2})FOLLOW_UP(?:\*{0,2})\s*:\s*([^\n]+)", flags=re.IGNORECASE)
 _RE_UNCERTAINTY = re.compile(
     r"(?:not readily available|not available in my|don't have (?:specific |enough |up-to-date |current |access to )?information|"
     r"do not have (?:specific |enough |up-to-date |current |access to )?information|"
@@ -138,6 +139,26 @@ def format_history_for_llm(
     return messages
 
 
+def _extract_follow_up(text: str) -> tuple[str, str]:
+    """Extrait une éventuelle ligne `FOLLOW_UP: ...` et la retire proprement de la réponse affichée/orale."""
+    raw = text or ""
+    match = _RE_FOLLOW_UP.search(raw)
+    if not match:
+        return raw.strip(), ""
+    candidate = match.group(1).strip().strip("\"'«»`*[]() ").strip()
+    cleaned_body = _RE_FOLLOW_UP.sub("", raw).strip()
+    # Ignore les placeholders ou relances trop courtes/longues
+    if (
+        len(candidate) < 8
+        or len(candidate) > 110
+        or "<" in candidate
+        or ">" in candidate
+        or candidate.lower().startswith(("none", "n/a", "null"))
+    ):
+        return cleaned_body, ""
+    return cleaned_body, candidate
+
+
 @dataclass
 class TwoPhaseAnswer:
     display_answer: str
@@ -154,6 +175,7 @@ class TwoPhaseAnswer:
     backend: str = "mock"
     raw_phase1: str = ""
     raw_phase2: str = ""
+    suggested_follow_up: str = ""
 
 
 def _build_qa_system_prompt(
@@ -187,7 +209,9 @@ def _build_qa_system_prompt(
             + " Rely strictly on the verified tool observations provided. "
             "If the observations mention country-specific agencies, websites, or commercial chains that the user did NOT ask about, "
             "omit those country-specific names and extract only universally useful guidance. "
-            "If the observations do not contain enough reliable information to answer, clearly say that you could not verify it instead of guessing."
+            "If the observations do not contain enough reliable information to answer, clearly say that you could not verify it instead of guessing. "
+            f"On a new line after your answer, optionally add one short, relevant next question the user could ask in {target_lang_name} "
+            "(under 10 words) prefixed strictly with: FOLLOW_UP: "
         )
     if allow_need_search:
         extra_mt = (
@@ -203,10 +227,14 @@ def _build_qa_system_prompt(
             "ONLY if the question asks about a specific named person, named organization/project, recent event, or changeable fact "
             "(officeholders, live news, prices, weather, statistics) that is NOT already answered in previous tool results and that you cannot verify, "
             f"reply ONLY with: NEED_SEARCH: <short search query without quotes>.{extra_mt}"
+            f"Otherwise, after giving your answer, you may optionally add on a new line one short, natural follow-up question in {target_lang_name} "
+            "(under 10 words) prefixed strictly with: FOLLOW_UP: "
         )
     return (
         base
-        + " If you are not certain or if the answer may have changed since your training, explicitly say that you cannot verify it instead of guessing."
+        + " If you are not certain or if the answer may have changed since your training, explicitly say that you cannot verify it instead of guessing. "
+        f"On a new line after your answer, optionally add one short, relevant follow-up question in {target_lang_name} "
+        "(under 10 words) prefixed strictly with: FOLLOW_UP: "
     )
 
 
@@ -260,7 +288,8 @@ def _build_react_system_prompt(
         "ACTION: <tool_name> | INPUT: <tool input>\n\n"
         "2) If you can answer now:\n"
         "THOUGHT: brief reason\n"
-        f"FINAL: your clear answer in {target_lang_name}"
+        f"FINAL: your clear answer in {target_lang_name}\n"
+        f"FOLLOW_UP: optional short relevant next question in {target_lang_name} (under 10 words)"
     )
 
 
@@ -732,6 +761,9 @@ class QAAgentRunner:
         display_answer = re.sub(r"\n?\[Previous tool results:.*?\]", "", display_answer, flags=re.IGNORECASE | re.DOTALL)
         display_answer = re.sub(r"\n?\[?NEED_SEARCH\s*:[^\n\]]*\]?", "", display_answer, flags=re.IGNORECASE).strip()
 
+        # Extrait la relance contextuelle unique (FOLLOW_UP:) avant la Phase 2 orale pour qu'elle ne passe jamais dans le TTS
+        display_answer, suggested_follow_up = _extract_follow_up(display_answer)
+
         # Phase 2 : reformatage oral strictement mono-tour (jamais d'historique !)
         speech_answer, reformat_ms, raw_phase2, rp_tok, rc_tok = self._reformat_for_speech(
             display_answer,
@@ -755,4 +787,5 @@ class QAAgentRunner:
             backend=backend,
             raw_phase1=raw_phase1,
             raw_phase2=raw_phase2,
+            suggested_follow_up=suggested_follow_up,
         )

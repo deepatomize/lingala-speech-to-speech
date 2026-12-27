@@ -286,6 +286,22 @@ class TestTextClean(unittest.TestCase):
         # Ne touche pas aux sous-chaînes au milieu d'un mot
         self.assertEqual(restore_proper_noun_casing("bongonga"), "bongonga")
 
+    def test_extract_contextual_follow_up_without_leaking_to_answer(self) -> None:
+        from pipeline.agent import _extract_follow_up
+
+        body, fu = _extract_follow_up(
+            "The current president of Gabon is Brice Oligui Nguema.\n"
+            "FOLLOW_UP: When was the 2025 presidential election held?"
+        )
+        self.assertEqual(body, "The current president of Gabon is Brice Oligui Nguema.")
+        self.assertEqual(fu, "When was the 2025 presidential election held?")
+        self.assertNotIn("FOLLOW_UP", body)
+
+        # Placeholder ignoré proprement
+        body2, fu2 = _extract_follow_up("Simple answer.\nFOLLOW_UP: <short question>")
+        self.assertEqual(body2, "Simple answer.")
+        self.assertEqual(fu2, "")
+
 
 class TestToolsAndRouting(unittest.TestCase):
     def test_safe_calculator_and_sandbox(self) -> None:

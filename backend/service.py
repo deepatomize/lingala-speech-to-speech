@@ -25,6 +25,7 @@ from pipeline.text_clean import (
     detect_source_leaks,
 )
 
+from .persistence import StorageSyncManager
 from .storage import AppStore, _safe_rel_path
 
 
@@ -48,6 +49,7 @@ class PipelineService:
         max_contributions_mb: float = 1024.0,
         ram_session_max: int = 128,
         ram_session_ttl_s: float = 3600.0,
+        sync_manager: StorageSyncManager | None = None,
     ) -> None:
         self.config_path = Path(config_path)
         self.audio_out_dir = Path(audio_out_dir)
@@ -57,6 +59,7 @@ class PipelineService:
             int(float(max_contributions_mb) * 1024 * 1024) if float(max_contributions_mb) > 0 else 0
         )
         self.store = store
+        self.sync_manager = sync_manager
         self.cfg: PipelineConfig = load_config(self.config_path)
         self.pipe = LingalaPipeline(self.cfg)
         self._gpu_lock = threading.Lock()
@@ -194,6 +197,8 @@ class PipelineService:
 
         if persist and self.store is not None:
             self.store.add_chat_turn(session_id, record_copy)
+            if self.sync_manager is not None:
+                self.sync_manager.mark_dirty()
         return next_idx
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
@@ -220,6 +225,8 @@ class PipelineService:
         with self._session_lock:
             removed_ram = self._ram_sessions.pop(session_id, None) is not None
         removed_db = self.store.delete_session(session_id) if self.store is not None else False
+        if removed_db and self.sync_manager is not None:
+            self.sync_manager.mark_dirty()
         return bool(removed_ram or removed_db)
 
     def _engines_snapshot(self) -> dict[str, str]:
@@ -292,10 +299,13 @@ class PipelineService:
                 else:
                     self.contributions_dir.mkdir(parents=True, exist_ok=True)
                     wav_name = f"asr_{uuid.uuid4().hex[:12]}.wav"
-                    shutil.copyfile(tmp_norm_path, self.contributions_dir / wav_name)
+                    saved_full_path = self.contributions_dir / wav_name
+                    shutil.copyfile(tmp_norm_path, saved_full_path)
                     audio_saved = True
                     saved_wav_name = wav_name
                     saved_wav_rel = _safe_rel_path(self.contributions_dir, wav_name)
+                    if self.sync_manager is not None:
+                        self.sync_manager.mirror_audio_file(saved_full_path, wav_name)
                     if self.store is not None:
                         contribution_id = self.store.add_audio_contribution(
                             {
@@ -314,6 +324,8 @@ class PipelineService:
                                 "consent": True,
                             }
                         )
+                        if self.sync_manager is not None:
+                            self.sync_manager.mark_dirty()
 
             return {
                 "text": asr_out.text,
@@ -644,6 +656,8 @@ class PipelineService:
                     tts_chunks_count=tts_out.chunks_count,
                     tts_backend=tts_out.backend,
                 )
+                if self.sync_manager is not None:
+                    self.sync_manager.mark_dirty()
 
         return {
             "audio_url": audio_url,

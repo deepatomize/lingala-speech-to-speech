@@ -1,6 +1,10 @@
-# DeepAtomize — Backend 100% Open-Source (FastAPI + Pipeline Lingala)
-# Compatible GPU 8 Go (configs/single_gpu_low_vram.yaml) et GPU 16-24 Go / Cloud Run L4 (configs/gpu_16gb_react.yaml).
-# Pour Cloud Run GPU avec Ollama Qwen 3.5 9B, exécuter Ollama en sidecar Cloud Run (localhost:11434).
+# DeepAtomize — Backend 100% Open-Source Auto-Hébergé (FastAPI + CT2 CUDA + ONNX + Ollama local)
+# Conçu pour Google Cloud Run GPU (NVIDIA L4 · europe-west1 · min-instances=0 · max-instances=1)
+# avec un bucket Google Cloud Storage monté en volume FUSE sur /mnt/storage :
+#   - /mnt/storage/models/  -> sunflowers-ct2-int8, nllb-ft-v1-ct2-int8, simba-tts-lin-onnx
+#   - /mnt/storage/ollama/  -> cache persistant du modèle qwen2.5:3b-instruct (0 API LLM externe)
+#   - /mnt/storage/backups/ -> sauvegarde auto cohérente sqlite3.backup() de app.db
+#   - /mnt/storage/contributions/audio/ -> copie des .wav opt-in
 
 FROM python:3.12-slim
 
@@ -8,7 +12,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIPELINE_CONFIG=configs/single_gpu_low_vram.yaml \
-    RATE_LIMIT_PER_HOUR=30 \
+    OLLAMA_MODEL=qwen2.5:3b-instruct \
+    PERSIST_BACKUP_DIR=/mnt/storage \
+    PERSIST_SYNC_INTERVAL_S=20 \
+    RATE_LIMIT_PER_HOUR=25 \
     MAX_CONCURRENT_INFERENCE=4 \
     ALLOWED_ORIGINS="https://deepatomize.org,https://www.deepatomize.org" \
     MAX_AUDIO_MB=5.0 \
@@ -21,13 +28,30 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     ca-certificates \
+    curl \
+    zstd \
+    libgomp1 \
+ && curl -fsSL https://ollama.com/install.sh | sh \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && \
-    pip install fastapi uvicorn[standard] python-multipart numpy PyYAML onnxruntime faster-whisper ctranslate2 transformers ddgs
+    pip install \
+      fastapi \
+      "uvicorn[standard]" \
+      python-multipart \
+      numpy \
+      PyYAML \
+      onnxruntime \
+      faster-whisper \
+      ctranslate2 \
+      transformers \
+      sentencepiece \
+      ddgs \
+      nvidia-cublas-cu12 \
+      "nvidia-cudnn-cu12==9.*"
 
 COPY pipeline /app/pipeline
 COPY backend /app/backend
@@ -35,8 +59,8 @@ COPY configs /app/configs
 COPY scripts /app/scripts
 COPY project.manifest.json /app/project.manifest.json
 
-# Monter ou copier les modèles convertis dans /app/models (ex. Cloud Storage FUSE ou image dédiée)
-RUN mkdir -p /app/models /app/data/outputs/api
+RUN chmod +x /app/scripts/cloudrun_entrypoint.sh && \
+    mkdir -p /app/models /app/data/outputs/api /app/data/contributions/audio
 
 EXPOSE 8080
-CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8080}"]
+ENTRYPOINT ["/app/scripts/cloudrun_entrypoint.sh"]

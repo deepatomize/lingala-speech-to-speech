@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .persistence import StorageSyncManager
 from .rate_limit import SlidingWindowRateLimiter
 from .service import PipelineService, resolve_default_config_path
 from .storage import AppStore
@@ -220,6 +221,7 @@ def create_app(
     trust_proxy_headers: bool | None = None,
     enable_docs: bool | None = None,
     expose_hardware_info: bool | None = None,
+    persist_backup_dir: str | Path | None = None,
 ) -> FastAPI:
     cfg_path = Path(config_path) if config_path else resolve_default_config_path()
     rl_max = rate_limit_per_hour or int(os.environ.get("RATE_LIMIT_PER_HOUR", "60"))
@@ -251,6 +253,21 @@ def create_app(
         else os.environ.get("EXPOSE_HARDWARE_INFO", "true").lower() in ("1", "true", "yes")
     )
 
+    raw_backup_dir = (
+        str(persist_backup_dir).strip()
+        if persist_backup_dir is not None
+        else os.environ.get("PERSIST_BACKUP_DIR", "").strip()
+    )
+    sync_mgr: StorageSyncManager | None = None
+    if raw_backup_dir:
+        sync_interval = float(os.environ.get("PERSIST_SYNC_INTERVAL_S", "20"))
+        sync_mgr = StorageSyncManager(
+            db_path=db_path,
+            backup_dir=raw_backup_dir,
+            sync_interval_s=sync_interval,
+        )
+        sync_mgr.restore_if_present()
+
     store = AppStore(db_path=db_path)
     contrib_dir = Path(contributions_dir) if contributions_dir else (Path(db_path).parent / "contributions" / "audio")
     service = PipelineService(
@@ -259,6 +276,7 @@ def create_app(
         store=store,
         contributions_dir=contrib_dir,
         max_contributions_mb=max_contrib_mb,
+        sync_manager=sync_mgr,
     )
     limiter = SlidingWindowRateLimiter(max_requests=rl_max, window_seconds=3600)
     inference_sem = threading.BoundedSemaphore(value=max_conc)
@@ -280,8 +298,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         service.startup(do_warmup=do_warmup)
-        yield
-        service.shutdown()
+        if sync_mgr is not None:
+            sync_mgr.start()
+        try:
+            yield
+        finally:
+            service.shutdown()
+            if sync_mgr is not None:
+                sync_mgr.close()
 
     app = FastAPI(
         title="DeepAtomize — Lingala Open Voice API (Sprint 1)",
@@ -339,6 +363,7 @@ def create_app(
         data["rate_limit_per_hour"] = rl_max
         data["max_audio_mb"] = round(max_bytes / (1024 * 1024), 1)
         data["max_concurrent_inference"] = max_conc
+        data["persistence_backup_enabled"] = sync_mgr is not None
         return data
 
     @app.get("/api/manifest")
@@ -461,6 +486,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Le consentement explicite est obligatoire.")
         payload = body.model_dump(exclude={"website_hp"})
         row_id = store.add_submission(payload)
+        if sync_mgr is not None:
+            sync_mgr.mark_dirty()
         webhook_url = os.environ.get("SUBMISSIONS_WEBHOOK_URL", "").strip()
         if webhook_url:
             _forward_webhook(webhook_url, {"id": row_id, **payload})
@@ -478,6 +505,8 @@ def create_app(
         payload = body.model_dump()
         payload["session_id"] = sid or ""
         row_id = store.add_feedback(payload)
+        if sync_mgr is not None:
+            sync_mgr.mark_dirty()
         return {"id": row_id, "status": "recorded"}
 
     # Si le build statique du frontend est présent (déploiement conteneur unique), le servir proprement.

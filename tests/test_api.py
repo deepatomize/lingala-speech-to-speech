@@ -598,6 +598,79 @@ class TestFastAPIBackend(unittest.TestCase):
         self.assertIsNotNone(out["audio_url"])
         self.assertEqual(out["backend"], "mock")
 
+    def test_cloudrun_persistence_backup_and_restore_across_restart(self) -> None:
+        # Simule un cycle complet Cloud Run scale-to-zero :
+        # Conteneur #1 écrit une conversation + un audio opt-in + un feedback -> arrêt propre ->
+        # disque local effacé -> Conteneur #2 démarre et restaure tout depuis persist_backup_dir.
+        backup_mount = self.tmp_dir / "gcs_mount"
+        db_container_1 = self.tmp_dir / "container1" / "app.db"
+        db_container_2 = self.tmp_dir / "container2" / "app.db"
+
+        wav_in = self.tmp_dir / "persist_voice.wav"
+        sr = 16000
+        tone = 0.1 * np.sin(2.0 * np.pi * 300.0 * np.linspace(0, 0.5, sr // 2, dtype=np.float32))
+        write_wav_pcm16(wav_in, tone, sample_rate=sr)
+
+        sid = "cloudrun_sess_01"
+        app1 = create_app(
+            config_path=ROOT / "configs" / "mock_dryrun.yaml",
+            db_path=db_container_1,
+            audio_out_dir=self.tmp_dir / "audio_c1",
+            warmup_on_start=False,
+            persist_backup_dir=backup_mount,
+        )
+        with TestClient(app1) as tc1:
+            h1 = tc1.get("/api/health").json()
+            self.assertTrue(h1["persistence_backup_enabled"])
+            with wav_in.open("rb") as fh:
+                tr = tc1.post(
+                    "/api/transcribe",
+                    files={"file": ("v.wav", fh, "audio/wav")},
+                    data={"consent_save_audio": "true", "session_id": sid},
+                )
+            self.assertEqual(tr.status_code, 200)
+            wav_name = tr.json()["wav_filename"]
+            rs = tc1.post(
+                "/api/respond",
+                json={
+                    "text": "Mbote, nalingi koyeba 10 + 15",
+                    "session_id": sid,
+                    "consent_save_chat": True,
+                },
+            )
+            self.assertEqual(rs.status_code, 200)
+            fb = tc1.post(
+                "/api/feedback",
+                json={"rating": "comprehensible", "session_id": sid, "turn_index": 1},
+            )
+            self.assertEqual(fb.status_code, 200)
+        # À la sortie du `with TestClient(app1)`, lifespan shutdown a flushé app.db dans backup_mount
+        self.assertTrue((backup_mount / "backups" / "app.db").is_file())
+        # Attend brièvement la copie asynchrone du .wav opt-in (thread daemon)
+        import time
+        mirrored_wav = backup_mount / "contributions" / "audio" / wav_name
+        for _ in range(30):
+            if mirrored_wav.is_file():
+                break
+            time.sleep(0.05)
+        self.assertTrue(mirrored_wav.is_file())
+
+        # Conteneur #2 démarre sur un disque local totalement vierge (db_container_2 inexistant)
+        self.assertFalse(db_container_2.exists())
+        app2 = create_app(
+            config_path=ROOT / "configs" / "mock_dryrun.yaml",
+            db_path=db_container_2,
+            audio_out_dir=self.tmp_dir / "audio_c2",
+            warmup_on_start=False,
+            persist_backup_dir=backup_mount,
+        )
+        with TestClient(app2) as tc2:
+            restored = tc2.get(f"/api/sessions/{sid}")
+            self.assertEqual(restored.status_code, 200)
+            payload = restored.json()
+            self.assertEqual(len(payload["turns"]), 1)
+            self.assertIn("10 + 15", payload["turns"][0]["input_ln"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@
   "modalities": ["voice", "text"],
   "languages": ["ln (Lingala)", "fang (V2)"],
   "license": "Open-Source R&D PoC (Non-Commercial V1 → Apache 2.0 V2)",
-  "repo_url": "https://github.com/deepatomize/lingala-sts-pipeline",
+  "repo_url": "https://github.com/deepatomize/lingala-speech-to-speech",
   "brand": {
     "palette": "P2 · Cobalt & Cyan",
     "logo": "N2 · D-Atome Neuronal (2→3→1)",

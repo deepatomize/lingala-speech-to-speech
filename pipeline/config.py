@@ -196,6 +196,21 @@ def detect_hardware() -> dict[str, Any]:
                 )
     except Exception:
         pass
+
+    # Fallback sans PyTorch (ex. conteneur léger CTranslate2 + ONNX sur Cloud Run GPU)
+    if not info["cuda_available"]:
+        try:
+            import ctranslate2
+
+            ct2_gpus = int(ctranslate2.get_cuda_device_count())
+            if ct2_gpus > 0:
+                info["cuda_available"] = True
+                info["gpu_count"] = ct2_gpus
+                for idx in range(ct2_gpus):
+                    info["gpus"].append({"index": idx, "name": "CUDA GPU (CTranslate2)", "total_vram_mb": 0})
+        except Exception:
+            pass
+
     return info
 
 

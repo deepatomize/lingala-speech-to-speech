@@ -268,6 +268,24 @@ class TestTextClean(unittest.TestCase):
         self.assertEqual(sanitize_path(ROOT / "models" / "nllb-ft-v1-ct2-int8"), "models/nllb-ft-v1-ct2-int8")
         self.assertFalse(sanitize_path(Path.home() / "secret_dir").startswith("/home/"))
 
+    def test_restore_proper_noun_casing_for_nllb_input(self) -> None:
+        from pipeline.text_clean import restore_proper_noun_casing
+
+        self.assertEqual(
+            restore_proper_noun_casing("nani ezali president na gabon."),
+            "nani ezali president na Gabon.",
+        )
+        self.assertEqual(
+            restore_proper_noun_casing("meteo na libreville mpe kinshasa lelo"),
+            "meteo na Libreville mpe Kinshasa lelo",
+        )
+        self.assertEqual(
+            restore_proper_noun_casing("mokonzi ya rdc na afrique du sud"),
+            "mokonzi ya RDC na Afrique du Sud",
+        )
+        # Ne touche pas aux sous-chaînes au milieu d'un mot
+        self.assertEqual(restore_proper_noun_casing("bongonga"), "bongonga")
+
 
 class TestToolsAndRouting(unittest.TestCase):
     def test_safe_calculator_and_sandbox(self) -> None:

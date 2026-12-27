@@ -18,6 +18,7 @@ from .text_clean import (
     clean_for_speech,
     count_markdown_residues,
     detect_source_leaks,
+    restore_proper_noun_casing,
 )
 from .translator import build_translator_adapter
 from .tts import build_tts_adapter
@@ -197,7 +198,7 @@ class LingalaPipeline:
         # 2) TTT forward (lin_Latn -> eng_Latn par défaut, ou fra_Latn)
         if self.cfg.mode == "pivot":
             ttt_f = self.translator.translate(
-                res.asr_text,
+                restore_proper_noun_casing(res.asr_text),
                 src_lang=self.cfg.translator.src_lang,
                 tgt_lang=self.cfg.translator.tgt_lang,
             )

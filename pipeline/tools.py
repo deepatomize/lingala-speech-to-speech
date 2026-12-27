@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import ast
 import datetime
+import html
 import json
 import math
 import operator
 import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -113,8 +115,82 @@ def current_datetime(tz_name: str = "UTC") -> ToolResult:
     return ToolResult(name="current_datetime", query=tz_name, output=now, ok=True)
 
 
+_RE_HTML_TAGS = re.compile(r"<[^>]+>")
+
+
+def _wikipedia_search(query: str, max_results: int = 3, timeout_s: float = 6.0) -> list[str]:
+    """Fallback fiable via l'API publique Wikipédia (ne bloque pas les IP cloud, 0 clé API)."""
+    ua = "DeepAtomize-OpenVoice/1.3 (https://deepatomize.org; open-source research)"
+    snippets: list[str] = []
+    for lang in ("en", "fr"):
+        if snippets:
+            break
+        try:
+            search_url = (
+                f"https://{lang}.wikipedia.org/w/api.php?"
+                + urllib.parse.urlencode(
+                    {
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": query,
+                        "srlimit": max(1, min(max_results, 4)),
+                        "format": "json",
+                        "utf8": "1",
+                    }
+                )
+            )
+            req = urllib.request.Request(search_url, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            hits = ((data.get("query") or {}).get("search")) or []
+            if not hits:
+                continue
+
+            # Récupère aussi les 3 premières phrases du meilleur article pour les faits courants (ex. président actuel)
+            top_title = str(hits[0].get("title") or "").strip()
+            if top_title:
+                try:
+                    ext_url = (
+                        f"https://{lang}.wikipedia.org/w/api.php?"
+                        + urllib.parse.urlencode(
+                            {
+                                "action": "query",
+                                "prop": "extracts",
+                                "exintro": "1",
+                                "explaintext": "1",
+                                "exsentences": "6",
+                                "titles": top_title,
+                                "format": "json",
+                                "utf8": "1",
+                            }
+                        )
+                    )
+                    req_ext = urllib.request.Request(ext_url, headers={"User-Agent": ua})
+                    with urllib.request.urlopen(req_ext, timeout=timeout_s) as resp_ext:
+                        ext_data = json.loads(resp_ext.read().decode("utf-8"))
+                    pages = ((ext_data.get("query") or {}).get("pages")) or {}
+                    for page in pages.values():
+                        extract = str(page.get("extract") or "").strip()
+                        if extract:
+                            snippets.append(f"1. {top_title} (Wikipedia): {extract[:900]}")
+                            break
+                except Exception:
+                    pass
+
+            for idx, h in enumerate(hits[:max_results], start=len(snippets) + 1):
+                title = str(h.get("title") or "").strip()
+                raw_snip = _RE_HTML_TAGS.sub("", html.unescape(str(h.get("snippet") or ""))).strip()
+                if title and raw_snip:
+                    snippets.append(f"{idx}. {title}: {raw_snip}")
+                if len(snippets) >= max_results:
+                    break
+        except Exception:
+            continue
+    return snippets
+
+
 def web_search(query: str, max_results: int = 3, timeout_s: float = 8.0, mock: bool = False) -> ToolResult:
-    """Recherche web : mock, Google Custom Search (si clés env), ddgs, puis fallback DDG Instant Answer."""
+    """Recherche web : mock, Google Custom Search (si clés env), ddgs (avec retry), Wikipédia API, puis DDG Instant Answer."""
     # Retire les guillemets parasites souvent ajoutés par les petits LLM (qui font échouer ddgs).
     q = (query or "").strip().strip("\"'«»`").strip()
     if not q:
@@ -138,7 +214,7 @@ def web_search(query: str, max_results: int = 3, timeout_s: float = 8.0, mock: b
                     {"key": g_key, "cx": g_cx, "q": q, "num": max(1, min(max_results, 10))}
                 )
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "lingala-sts-poc/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "DeepAtomize-OpenVoice/1.3"})
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             items = data.get("items") or []
@@ -152,33 +228,41 @@ def web_search(query: str, max_results: int = 3, timeout_s: float = 8.0, mock: b
         except Exception:
             pass
 
-    # 2. Option ddgs / duckduckgo_search (vrais résultats web)
-    for mod_name in ("ddgs", "duckduckgo_search"):
-        try:
-            mod = __import__(mod_name)
-            ddgs_cls = getattr(mod, "DDGS", None)
-            if ddgs_cls is None:
+    # 2. Option ddgs / duckduckgo_search (vrais résultats web, avec 1 retry en cas d'échec transitoire)
+    for attempt in range(2):
+        for mod_name in ("ddgs", "duckduckgo_search"):
+            try:
+                mod = __import__(mod_name)
+                ddgs_cls = getattr(mod, "DDGS", None)
+                if ddgs_cls is None:
+                    continue
+                with ddgs_cls() as ddgs:
+                    hits = list(ddgs.text(q, max_results=max_results))
+                if hits:
+                    lines = []
+                    for idx, h in enumerate(hits, start=1):
+                        title = (h.get("title") or "").strip()
+                        body = (h.get("body") or "").strip()
+                        lines.append(f"{idx}. {title}: {body}")
+                    return ToolResult(name="web_search", query=q, output="\n".join(lines), ok=True)
+            except Exception:
                 continue
-            with ddgs_cls() as ddgs:
-                hits = list(ddgs.text(q, max_results=max_results))
-            if hits:
-                lines = []
-                for idx, h in enumerate(hits, start=1):
-                    title = (h.get("title") or "").strip()
-                    body = (h.get("body") or "").strip()
-                    lines.append(f"{idx}. {title}: {body}")
-                return ToolResult(name="web_search", query=q, output="\n".join(lines), ok=True)
-        except Exception:
-            continue
+        if attempt == 0:
+            time.sleep(0.25)
 
-    # 2. Fallback HTTP léger sans dépendance externe (DuckDuckGo Instant Answer JSON)
+    # 3. Fallback fiable Wikipédia API (en + fr) — idéal sur IP cloud (présidents, pays, entités, biographies)
+    wiki_hits = _wikipedia_search(q, max_results=max_results, timeout_s=min(timeout_s, 6.0))
+    if wiki_hits:
+        return ToolResult(name="web_search", query=q, output="\n".join(wiki_hits), ok=True)
+
+    # 4. Fallback HTTP léger sans dépendance externe (DuckDuckGo Instant Answer JSON)
     try:
         url = (
             "https://api.duckduckgo.com/?q="
             + urllib.parse.quote_plus(q)
             + "&format=json&no_html=1&skip_disambig=1"
         )
-        req = urllib.request.Request(url, headers={"User-Agent": "lingala-sts-poc/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "DeepAtomize-OpenVoice/1.3"})
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         snippets: list[str] = []

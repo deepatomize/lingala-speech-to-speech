@@ -227,7 +227,7 @@ def _build_react_system_prompt(
 
     rules = [
         "- Never invent facts, acronyms, addresses, or tool names.",
-        "- Location neutrality: if the user did NOT specify a country, city, or organization, keep guidance universally applicable and NEVER recommend country-specific agencies or chains (e.g. CDC, MinuteClinic, CVS, NHS) from search results.",
+        "- Location neutrality: if the user did NOT specify a country, city, or organization, keep guidance universally applicable and NEVER assume the United States or recommend country-specific agencies or chains (e.g. CDC, MinuteClinic, CVS, NHS). If a question asks for an officeholder (e.g. 'Who is the president?') without specifying which country or organization (and none was mentioned in earlier turns), ask politely in FINAL which country or organization they mean.",
     ]
     if has_history:
         rules.append(
@@ -343,7 +343,14 @@ class QAAgentRunner:
 
         if initial_obs:
             for obs in initial_obs:
-                scratchpad.append(f"OBSERVATION ({obs.name}): {obs.output}")
+                if obs.ok:
+                    scratchpad.append(f"OBSERVATION ({obs.name}): {obs.output[:1400]}")
+                else:
+                    scratchpad.append(
+                        f"OBSERVATION ({obs.name} FAILED): {obs.output}. "
+                        "Do NOT invent or assume outdated leaders, prices, or live facts from memory; "
+                        "clearly state in FINAL that live verification is currently unavailable."
+                    )
 
         seen_calls: set[tuple[str, str]] = set()
         steps_run = 0
@@ -531,6 +538,33 @@ class QAAgentRunner:
         elif route == "fast_time":
             t0 = time.perf_counter()
             tres = self._run_tool("current_datetime", self.cfg.default_timezone)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            tool_ms += dt_ms
+            tool_calls.append(
+                {
+                    "tool": tres.name,
+                    "input": tres.query,
+                    "ok": tres.ok,
+                    "latency_ms": round(dt_ms, 2),
+                    "output_preview": tres.output[:360],
+                }
+            )
+            pre_obs.append(tres)
+        elif (
+            route == "react_web"
+            and self.cfg.enable_web_search
+            and len((question or "").split()) >= 4
+            and re.search(r"\b[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}\b", (question or "").strip()[1:])
+            and not re.search(
+                r"\b(?:he|she|his|her|him|they|them|their|it|its|that|this|il|elle|lui|son|sa|ses|leur|cela|ça)\b",
+                question or "",
+                flags=re.IGNORECASE,
+            )
+        ):
+            # Pré-recherche Web directe pour les questions autonomes nommant une entité/lieu
+            # (évite qu'un petit LLM saute web_search et réponde avec ses poids 2024, tout en divisant la latence par 2).
+            t0 = time.perf_counter()
+            tres = self._run_tool("web_search", question)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             tool_ms += dt_ms
             tool_calls.append(

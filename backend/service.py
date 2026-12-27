@@ -23,6 +23,7 @@ from pipeline.text_clean import (
     clean_for_display_translation,
     clean_for_speech,
     detect_source_leaks,
+    restore_proper_noun_casing,
 )
 
 from .persistence import StorageSyncManager
@@ -389,9 +390,10 @@ class PipelineService:
 
         # 1) TTT forward (lin -> pivot) — strictement mono-tour (verrou GPU court)
         if mode == "pivot":
+            ttt_input_ln = restore_proper_noun_casing(cleaned_in)
             with self._gpu_lock:
                 ttt_f = self.pipe.translator.translate(
-                    cleaned_in,
+                    ttt_input_ln,
                     src_lang=self.cfg.translator.src_lang,
                     tgt_lang=pivot_lang,
                 )

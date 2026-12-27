@@ -267,10 +267,12 @@ def create_app(
     sync_mgr: StorageSyncManager | None = None
     if raw_backup_dir:
         sync_interval = float(os.environ.get("PERSIST_SYNC_INTERVAL_S", "20"))
+        sync_immediate = os.environ.get("PERSIST_SYNC_IMMEDIATE", "false").lower() in ("1", "true", "yes")
         sync_mgr = StorageSyncManager(
             db_path=db_path,
             backup_dir=raw_backup_dir,
             sync_interval_s=sync_interval,
+            immediate_sync=sync_immediate,
         )
         sync_mgr.restore_if_present()
 

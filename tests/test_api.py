@@ -762,6 +762,47 @@ class TestFastAPIBackend(unittest.TestCase):
             self.assertEqual(h.status_code, 200)
             self.assertTrue(h.json()["ready"])
 
+    def test_cloudrun_cpu_profile_and_immediate_sync(self) -> None:
+        import os as _os
+        from unittest.mock import patch
+
+        from pipeline.config import load_config
+
+        cpu_cfg = load_config(ROOT / "configs" / "cloudrun_cpu.yaml")
+        self.assertEqual(cpu_cfg.asr.device, "cpu")
+        self.assertEqual(cpu_cfg.asr.compute_type, "int8")
+        self.assertEqual(cpu_cfg.translator.device, "cpu")
+        self.assertEqual(cpu_cfg.translator.compute_type, "int8")
+        self.assertFalse(cpu_cfg.translator.fix_mistral_regex)
+        self.assertEqual(cpu_cfg.llm.ollama_num_gpu, 0)
+        self.assertGreaterEqual(cpu_cfg.llm.timeout_seconds, 150.0)
+        self.assertEqual(cpu_cfg.tts.device, "cpu")
+
+        backup_mount = self.tmp_dir / "gcs_cpu_immediate"
+        with patch.dict(_os.environ, {"PERSIST_SYNC_IMMEDIATE": "true"}, clear=False):
+            app_imm = create_app(
+                config_path=ROOT / "configs" / "mock_dryrun.yaml",
+                db_path=self.tmp_dir / "imm.db",
+                audio_out_dir=self.tmp_dir / "audio_imm",
+                warmup_on_start=False,
+                persist_backup_dir=backup_mount,
+            )
+            with TestClient(app_imm) as tc:
+                sid = "imm_sess_123456"
+                rs = tc.post(
+                    "/api/respond",
+                    json={"text": "10 + 15", "session_id": sid, "consent_save_chat": True},
+                )
+                self.assertEqual(rs.status_code, 200)
+                # Avant même le shutdown du conteneur (et sans aucun sleep), app.db est déjà synchronisé !
+                self.assertTrue((backup_mount / "backups" / "app.db").is_file())
+                sy = tc.post(
+                    "/api/synthesize",
+                    json={"text": rs.json()["final_ln_text"], "session_id": sid, "turn_index": 1},
+                )
+                self.assertEqual(sy.status_code, 200)
+                self.assertTrue((backup_mount / "outputs" / "api" / sy.json()["filename"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

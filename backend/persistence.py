@@ -40,6 +40,7 @@ class StorageSyncManager:
         db_path: str | Path,
         backup_dir: str | Path,
         sync_interval_s: float = 20.0,
+        immediate_sync: bool = False,
     ) -> None:
         self.db_path = Path(db_path)
         self.backup_dir = Path(backup_dir)
@@ -48,6 +49,7 @@ class StorageSyncManager:
         self.audio_backup_dir = self.backup_dir / "contributions" / "audio"
         self.tts_backup_dir = self.backup_dir / "outputs" / "api"
         self.sync_interval_s = max(0.5, float(sync_interval_s))
+        self.immediate_sync = bool(immediate_sync)
 
         self._sync_lock = threading.Lock()
         self._dirty_event = threading.Event()
@@ -116,6 +118,9 @@ class StorageSyncManager:
                     tmp_local_path.unlink(missing_ok=True)
 
     def mark_dirty(self) -> None:
+        if self.immediate_sync:
+            self.sync_db_now()
+            return
         self._dirty_event.set()
 
     def mirror_audio_file(self, local_path: str | Path, filename: str, blocking: bool = False) -> None:
@@ -132,7 +137,7 @@ class StorageSyncManager:
             except Exception:
                 logger.exception("Erreur lors de la copie de l'audio opt-in vers le stockage persistant.")
 
-        if blocking:
+        if blocking or self.immediate_sync:
             _copy()
         else:
             t = threading.Thread(target=_copy, name="da-audio-sync", daemon=True)
@@ -157,7 +162,7 @@ class StorageSyncManager:
             except Exception:
                 logger.exception("Erreur lors de la copie du WAV TTS vers le stockage persistant.")
 
-        if blocking:
+        if blocking or self.immediate_sync:
             _copy()
         else:
             t = threading.Thread(target=_copy, name="da-tts-sync", daemon=True)
@@ -176,6 +181,10 @@ class StorageSyncManager:
         return None
 
     def start(self) -> None:
+        if self.immediate_sync:
+            # En mode synchrone (Cloud Run facturation à la requête / CPU throttlé hors requête),
+            # chaque écriture flushe immédiatement sans dépendre d'un thread en arrière-plan.
+            return
         if self._worker is not None and self._worker.is_alive():
             return
         self._stop_event.clear()

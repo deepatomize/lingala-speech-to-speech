@@ -1,0 +1,74 @@
+name: cloudrun_cpu_en
+mode: pivot
+warmup: false
+save_audio: true
+low_vram_sequential: false
+translate_display: true
+
+# Profil CPU pur pour Google Cloud Run (4 vCPU, 8 GiB RAM, facturation à la requête = $0 en inactivité).
+# 100% open-source auto-hébergé (0 API LLM externe) :
+# ASR faster-whisper INT8 CPU + NLLB CT2 INT8 CPU + Ollama Qwen2.5-3B Q4 CPU + Simba-TTS ONNX CPU.
+
+asr:
+  backend: faster_whisper
+  model_path: models/sunflowers-ct2-int8
+  language: ln
+  device: cpu
+  compute_type: int8
+  cpu_threads: 4
+  beam_size: 1
+  vad_filter: true
+  vad_speech_pad_ms: 400
+  vad_min_silence_duration_ms: 500
+  vad_threshold: 0.35
+  condition_on_previous_text: false
+  without_timestamps: true
+
+translator:
+  backend: nllb_ct2
+  model_path: models/nllb-ft-v1-ct2-int8
+  src_lang: lin_Latn
+  tgt_lang: eng_Latn
+  device: cpu
+  compute_type: int8
+  cpu_threads: 4
+  beam_size: 3
+  max_decoding_length: 140
+  fix_mistral_regex: false
+
+llm:
+  backend: ollama
+  model: qwen2.5:3b-instruct
+  api_base: http://127.0.0.1:11434
+  ollama_num_gpu: 0
+  max_new_tokens: 160
+  temperature: 0.2
+  num_ctx: 2048
+  stream: true
+  keep_alive: 10m
+  timeout_seconds: 180.0
+  think: false
+
+agent:
+  mode: auto
+  max_react_steps: 2
+  enable_web_search: true
+  enable_calculator: true
+  reformat_mode: auto
+  auto_skip_reformat_chars: 220
+  speech_max_sentences: 3
+  max_history_turns: 4
+
+tts:
+  backend: onnx_vits
+  model_path: models/simba-tts-lin-onnx
+  device: cpu
+  cpu_threads: 4
+  sample_rate: 16000
+  max_chars: 360
+  chunk_max_chars: 160
+  output_dir: data/outputs/cloudrun_cpu
+
+text_clean:
+  max_sentences: 3
+  max_chars: 360

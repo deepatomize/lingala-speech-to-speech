@@ -473,8 +473,16 @@ def create_app(
             raise HTTPException(status_code=400, detail="Nom de fichier invalide.")
         target = (service.audio_out_dir / filename).resolve()
         if target.parent != service.audio_out_dir.resolve() or not target.exists():
-            raise HTTPException(status_code=404, detail="Fichier audio introuvable.")
-        return FileResponse(str(target), media_type="audio/wav", filename=filename)
+            backup_target = sync_mgr.resolve_tts_backup(filename) if sync_mgr is not None else None
+            if backup_target is None:
+                raise HTTPException(status_code=404, detail="Fichier audio introuvable.")
+            target = backup_target
+        return FileResponse(
+            str(target),
+            media_type="audio/wav",
+            filename=filename,
+            content_disposition_type="inline",
+        )
 
     @app.post("/api/submissions")
     def submit(request: Request, body: SubmissionRequest) -> dict:

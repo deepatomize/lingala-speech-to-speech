@@ -46,6 +46,7 @@ class StorageSyncManager:
         self.db_backup_dir = self.backup_dir / "backups"
         self.db_backup_path = self.db_backup_dir / "app.db"
         self.audio_backup_dir = self.backup_dir / "contributions" / "audio"
+        self.tts_backup_dir = self.backup_dir / "outputs" / "api"
         self.sync_interval_s = max(0.5, float(sync_interval_s))
 
         self._sync_lock = threading.Lock()
@@ -136,6 +137,43 @@ class StorageSyncManager:
         else:
             t = threading.Thread(target=_copy, name="da-audio-sync", daemon=True)
             t.start()
+
+    def mirror_tts_file(self, local_path: str | Path, filename: str, keep: int = 80, blocking: bool = False) -> None:
+        """Recopie le WAV TTS généré vers le stockage persistant pour survivre aux redémarrages Cloud Run."""
+        src = Path(local_path)
+        safe_name = Path(filename).name
+        if not src.is_file() or not safe_name:
+            return
+
+        def _copy() -> None:
+            try:
+                self.tts_backup_dir.mkdir(parents=True, exist_ok=True)
+                dst = self.tts_backup_dir / safe_name
+                shutil.copyfile(src, dst)
+                # Garde au maximum les `keep` derniers WAV TTS sur le stockage persistant (~12 Mo max)
+                wavs = sorted(self.tts_backup_dir.glob("ln_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old in wavs[keep:]:
+                    old.unlink(missing_ok=True)
+            except Exception:
+                logger.exception("Erreur lors de la copie du WAV TTS vers le stockage persistant.")
+
+        if blocking:
+            _copy()
+        else:
+            t = threading.Thread(target=_copy, name="da-tts-sync", daemon=True)
+            t.start()
+
+    def resolve_tts_backup(self, filename: str) -> Path | None:
+        safe_name = Path(filename).name
+        if not safe_name:
+            return None
+        candidate = (self.tts_backup_dir / safe_name).resolve()
+        try:
+            if candidate.parent == self.tts_backup_dir.resolve() and candidate.is_file():
+                return candidate
+        except OSError:
+            return None
+        return None
 
     def start(self) -> None:
         if self._worker is not None and self._worker.is_alive():

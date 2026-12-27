@@ -639,6 +639,17 @@ class TestFastAPIBackend(unittest.TestCase):
                 },
             )
             self.assertEqual(rs.status_code, 200)
+            sy = tc1.post(
+                "/api/synthesize",
+                json={
+                    "text": rs.json()["final_ln_text"],
+                    "session_id": sid,
+                    "turn_index": rs.json()["turn_index"],
+                },
+            )
+            self.assertEqual(sy.status_code, 200)
+            tts_audio_url = sy.json()["audio_url"]
+            tts_filename = sy.json()["filename"]
             fb = tc1.post(
                 "/api/feedback",
                 json={"rating": "comprehensible", "session_id": sid, "turn_index": 1},
@@ -646,16 +657,18 @@ class TestFastAPIBackend(unittest.TestCase):
             self.assertEqual(fb.status_code, 200)
         # À la sortie du `with TestClient(app1)`, lifespan shutdown a flushé app.db dans backup_mount
         self.assertTrue((backup_mount / "backups" / "app.db").is_file())
-        # Attend brièvement la copie asynchrone du .wav opt-in (thread daemon)
+        # Attend brièvement la copie asynchrone du .wav opt-in et du .wav TTS (threads daemon)
         import time
         mirrored_wav = backup_mount / "contributions" / "audio" / wav_name
+        mirrored_tts = backup_mount / "outputs" / "api" / tts_filename
         for _ in range(30):
-            if mirrored_wav.is_file():
+            if mirrored_wav.is_file() and mirrored_tts.is_file():
                 break
             time.sleep(0.05)
         self.assertTrue(mirrored_wav.is_file())
+        self.assertTrue(mirrored_tts.is_file())
 
-        # Conteneur #2 démarre sur un disque local totalement vierge (db_container_2 inexistant)
+        # Conteneur #2 démarre sur un disque local totalement vierge (db_container_2 + audio_c2 inexistants)
         self.assertFalse(db_container_2.exists())
         app2 = create_app(
             config_path=ROOT / "configs" / "mock_dryrun.yaml",
@@ -670,6 +683,11 @@ class TestFastAPIBackend(unittest.TestCase):
             payload = restored.json()
             self.assertEqual(len(payload["turns"]), 1)
             self.assertIn("10 + 15", payload["turns"][0]["input_ln"])
+            # Le WAV TTS généré par le Conteneur #1 reste téléchargeable/lisible en inline depuis le Conteneur #2 !
+            audio_resp = tc2.get(tts_audio_url)
+            self.assertEqual(audio_resp.status_code, 200)
+            self.assertIn("audio/wav", audio_resp.headers.get("content-type", ""))
+            self.assertIn("inline", audio_resp.headers.get("content-disposition", ""))
 
 
 if __name__ == "__main__":

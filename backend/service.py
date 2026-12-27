@@ -635,6 +635,9 @@ class PipelineService:
         saved_rel_path = _safe_rel_path(self.audio_out_dir, filename) if saved_filename else ""
         tts_rtf = round(tts_out.rtf, 3)
 
+        if saved_filename and self.sync_manager is not None:
+            self.sync_manager.mirror_tts_file(out_path, saved_filename)
+
         if session_id and turn_index and saved_filename:
             with self._session_lock:
                 sess = self._ram_sessions.get(session_id)

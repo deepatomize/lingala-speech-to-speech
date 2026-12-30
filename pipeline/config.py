@@ -22,6 +22,9 @@ class ASRConfig:
     vad_threshold: float = 0.35
     condition_on_previous_text: bool = False
     without_timestamps: bool = True  # Crucial pour SunflowerASR (fine-tuné sans timestamps : évite de rogner le 1er token BPE)
+    detect_non_lingala_voice: bool = True  # Pass 2 conditionnelle FR/EN uniquement si Pass 1 != "ln" (0 ms sur Lingala)
+    non_lingala_min_prob: float = 0.50
+    non_lingala_max_ln_prob: float = 0.20
     cpu_threads: int = 4
     sample_rate: int = 16000
 

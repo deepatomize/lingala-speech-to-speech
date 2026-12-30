@@ -18,16 +18,148 @@ logger = logging.getLogger(__name__)
 from pipeline.agent import ConversationTurn, QAAgentRunner
 from pipeline.audio import load_wav_mono_float32, normalize_audio_ffmpeg
 from pipeline.config import PipelineConfig, detect_hardware, load_config
+from pipeline.lang_detect import (
+    detect_confirmation,
+    detect_confirmation_language,
+    detect_explicit_language_request,
+    detect_language,
+    detect_return_to_lingala,
+    is_pure_language_meta_query,
+)
 from pipeline.orchestrator import LingalaPipeline, StageTiming, _lang_display_name
 from pipeline.text_clean import (
     clean_for_display_translation,
     clean_for_speech,
     detect_source_leaks,
+    normalize_lingala_asr_text,
     restore_proper_noun_casing,
 )
 
 from .persistence import StorageSyncManager
 from .storage import AppStore, _safe_rel_path
+
+_META_ROUTES = frozenset(
+    {
+        "lang_confirm_prompt",
+        "lang_switch_confirmed",
+        "lang_switch_cancelled",
+        "lang_switch_lingala",
+    }
+)
+
+
+def _mode_capabilities(session_mode: str) -> tuple[bool, bool]:
+    """Retourne (tts_enabled, voice_input_enabled) selon l'état de la session."""
+    if session_mode == "lingala_voice":
+        return True, True
+    if session_mode == "awaiting_lang_confirm":
+        return False, True
+    return False, False
+
+
+def _infer_turn_mode(turn: dict[str, Any]) -> str:
+    """Déduit le mode conversationnel d'un tour (RAM ou réhydraté depuis SQLite)."""
+    sm = str(turn.get("session_mode") or "").strip()
+    if sm in ("lingala_voice", "text_only_fr", "text_only_en", "awaiting_lang_confirm"):
+        return sm
+    if str(turn.get("mode") or "") == "direct_text":
+        for st in turn.get("stages") or []:
+            if isinstance(st, dict) and st.get("stage") == "qa_llm":
+                extra = st.get("extra") or {}
+                dlang = str(extra.get("direct_text_lang") or "").strip().lower()
+                if dlang == "fr":
+                    return "text_only_fr"
+                if dlang == "en":
+                    return "text_only_en"
+        return "text_only_fr" if str(turn.get("pivot_lang") or "") == "fra_Latn" else "text_only_en"
+    return "lingala_voice"
+
+
+def _build_confirmation_prompt(target_lang: str) -> dict[str, str]:
+    if target_lang == "fr_en":
+        return {
+            "target_lang": "fr_en",
+            "target_mode": "text_only_fr",
+            "yes_label": "Continuer en français (écrit)",
+            "yes_value": "Français",
+            "alt_yes_label": "Continue in English (text)",
+            "alt_yes_value": "English",
+            "no_label": "Rester en vocal Lingala",
+            "no_value": "Non",
+        }
+    if target_lang == "fr":
+        return {
+            "target_lang": "fr",
+            "target_mode": "text_only_fr",
+            "yes_label": "Continuer en français (écrit)",
+            "no_label": "Rester en vocal Lingala",
+            "yes_value": "Oui",
+            "no_value": "Non",
+        }
+    return {
+        "target_lang": "en",
+        "target_mode": "text_only_en",
+        "yes_label": "Continue in English (text)",
+        "no_label": "Stay in Lingala voice",
+        "yes_value": "Yes",
+        "no_value": "No",
+    }
+
+
+def _build_lang_confirm_message(
+    target_lang: str,
+    input_source: str,
+    is_explicit_lang_query: bool = False,
+) -> str:
+    if target_lang == "fr_en" or input_source == "voice":
+        return (
+            "Je perçois que vous parlez en français ou en anglais. "
+            "Je suis avant tout conçu pour les échanges vocaux en lingala, "
+            "mais je peux vous répondre à l'écrit dans l'une de ces deux langues (sans voix ni audio). "
+            "/ I noticed you spoke in English or French. "
+            "I'm primarily built for Lingala voice conversations, "
+            "but I can reply in English or French text-only (no audio)."
+        )
+
+    if target_lang == "fr":
+        if is_explicit_lang_query:
+            return (
+                "Oui, je peux aussi vous répondre en français ! "
+                "Je suis avant tout conçu pour les échanges vocaux en lingala, "
+                "mais nous pouvons continuer cette discussion en français à l'écrit "
+                "(sans micro ni synthèse audio). Souhaitez-vous passer en français à l'écrit ?"
+            )
+        return (
+            "Je vois que vous m'écrivez en français. "
+            "Je suis avant tout conçu pour les échanges vocaux en lingala, "
+            "mais je peux tout à fait vous répondre en français à l'écrit "
+            "(sans voix ni audio). Souhaitez-vous continuer en français à l'écrit ?"
+        )
+
+    if is_explicit_lang_query:
+        return (
+            "Yes, I can also reply in English! "
+            "I'm primarily built for voice conversations in Lingala, "
+            "but we can continue this chat in English text-only "
+            "(without microphone or audio replies). Would you like to switch to English text mode?"
+        )
+    return (
+        "I notice you're writing to me in English. "
+        "I'm primarily built for voice conversations in Lingala, "
+        "but I can gladly answer you in English in text-only mode "
+        "(without voice or audio). Would you like to continue in English text-only?"
+    )
+
+
+def _build_lang_confirm_reply(
+    target_lang: str,
+    input_source: str,
+    is_explicit_lang_query: bool = False,
+) -> tuple[str, dict[str, str]]:
+    return (
+        _build_lang_confirm_message(target_lang, input_source, is_explicit_lang_query=is_explicit_lang_query),
+        _build_confirmation_prompt(target_lang),
+    )
 
 
 def _safe_model_ref(model_path: str) -> str:
@@ -67,6 +199,7 @@ class PipelineService:
         self._tts_lock = threading.Lock()
         self._lock = self._gpu_lock  # alias rétrocompatible
         self._session_lock = threading.Lock()
+        self._session_mutexes: dict[str, threading.Lock] = {}
         self._ram_sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._ram_session_max = max(8, int(ram_session_max))
         self._ram_session_ttl_s = max(60.0, float(ram_session_ttl_s))
@@ -146,6 +279,15 @@ class PipelineService:
             "warmup_ms": self.warmup_ms,
         }
 
+    def _get_session_mutex(self, session_id: str) -> threading.Lock:
+        """Retourne un verrou dédié à session_id pour sérialiser respond_text sans bloquer d'autres sessions."""
+        with self._session_lock:
+            mutex = self._session_mutexes.get(session_id)
+            if mutex is None:
+                mutex = threading.Lock()
+                self._session_mutexes[session_id] = mutex
+            return mutex
+
     def _prune_ram_sessions_locked(self) -> None:
         now = time.monotonic()
         expired = [
@@ -154,38 +296,140 @@ class PipelineService:
         ]
         for sid in expired:
             self._ram_sessions.pop(sid, None)
+            mtx = self._session_mutexes.get(sid)
+            if mtx is not None and not mtx.locked():
+                self._session_mutexes.pop(sid, None)
         while len(self._ram_sessions) > self._ram_session_max:
-            self._ram_sessions.popitem(last=False)
+            evicted_sid, _ = self._ram_sessions.popitem(last=False)
+            mtx = self._session_mutexes.get(evicted_sid)
+            if mtx is not None and not mtx.locked():
+                self._session_mutexes.pop(evicted_sid, None)
+        if len(self._session_mutexes) > self._ram_session_max * 2:
+            orphans = [
+                sid
+                for sid, mtx in self._session_mutexes.items()
+                if sid not in self._ram_sessions and not mtx.locked()
+            ]
+            for sid in orphans:
+                self._session_mutexes.pop(sid, None)
 
-    def _load_session_history(self, session_id: str) -> list[ConversationTurn]:
+    def _ensure_ram_session_loaded(self, session_id: str) -> dict[str, Any] | None:
         with self._session_lock:
             self._prune_ram_sessions_locked()
             sess = self._ram_sessions.get(session_id)
             if sess is not None:
                 self._ram_sessions.move_to_end(session_id)
-                turns = list(sess["turns"])
-            else:
-                turns = []
+                return sess
 
-        if not turns and self.store is not None:
+        if self.store is not None:
             stored = self.store.get_session(session_id, limit=50)
             if stored is not None:
-                turns = list(stored["turns"])
+                hydrated = {
+                    "session_id": session_id,
+                    "created_at": stored["created_at"],
+                    "updated_at": stored["updated_at"],
+                    "pivot_lang": stored["pivot_lang"],
+                    "intranet_only": stored["intranet_only"],
+                    "session_mode": stored.get("session_mode") or "lingala_voice",
+                    "pending_lang": stored.get("pending_lang") or "",
+                    "pending_question": "",
+                    "persisted": True,
+                    "turns": list(stored["turns"]),
+                    "_updated_mono": time.monotonic(),
+                }
                 with self._session_lock:
-                    self._ram_sessions[session_id] = {
-                        "session_id": session_id,
-                        "created_at": stored["created_at"],
-                        "updated_at": stored["updated_at"],
-                        "pivot_lang": stored["pivot_lang"],
-                        "intranet_only": stored["intranet_only"],
-                        "persisted": True,
-                        "turns": list(turns),
-                        "_updated_mono": time.monotonic(),
-                    }
+                    self._ram_sessions[session_id] = hydrated
                     self._prune_ram_sessions_locked()
+                return hydrated
+        return None
+
+    def _get_session_state(self, session_id: str | None) -> tuple[str, str, str]:
+        if not session_id:
+            return "lingala_voice", "", ""
+        sess = self._ensure_ram_session_loaded(session_id)
+        if sess is None:
+            return "lingala_voice", "", ""
+        return (
+            str(sess.get("session_mode") or "lingala_voice"),
+            str(sess.get("pending_lang") or ""),
+            str(sess.get("pending_question") or ""),
+        )
+
+    def _set_session_state(
+        self,
+        session_id: str,
+        session_mode: str,
+        pending_lang: str = "",
+        pending_question: str = "",
+        pivot_lang: str = "eng_Latn",
+        intranet_only: bool = False,
+        persist: bool = False,
+    ) -> None:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._session_lock:
+            self._prune_ram_sessions_locked()
+            sess = self._ram_sessions.get(session_id)
+            if sess is None:
+                sess = {
+                    "session_id": session_id,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "pivot_lang": pivot_lang,
+                    "intranet_only": bool(intranet_only),
+                    "session_mode": session_mode,
+                    "pending_lang": pending_lang,
+                    "pending_question": pending_question,
+                    "persisted": bool(persist),
+                    "turns": [],
+                    "_updated_mono": time.monotonic(),
+                }
+                self._ram_sessions[session_id] = sess
+            else:
+                self._ram_sessions.move_to_end(session_id)
+                sess["updated_at"] = ts
+                sess["session_mode"] = session_mode
+                sess["pending_lang"] = pending_lang
+                sess["pending_question"] = pending_question
+                sess["_updated_mono"] = time.monotonic()
+            was_persisted = bool(sess.get("persisted"))
+
+        if (persist or was_persisted) and not intranet_only and self.store is not None:
+            if self.store.update_session_state(session_id, session_mode, pending_lang):
+                if self.sync_manager is not None:
+                    self.sync_manager.mark_dirty()
+
+    def _load_session_history(
+        self,
+        session_id: str,
+        target_mode: str | None = None,
+    ) -> list[ConversationTurn]:
+        sess = self._ensure_ram_session_loaded(session_id)
+        turns = list(sess["turns"]) if sess is not None else []
+
+        selected: list[dict[str, Any]] = []
+        if target_mode is None:
+            for t in turns:
+                if str(t.get("qa_route") or "") in _META_ROUTES:
+                    continue
+                selected.append(t)
+        else:
+            # Conserve uniquement les tours consécutifs les plus récents du même mode :
+            # évite d'injecter d'anciens tours vocaux Lingala bruités dans un premier tour FR/EN confirmé,
+            # tout en préservant le vrai multi-tour entre tours consécutifs du même mode.
+            for t in reversed(turns):
+                qa_route = str(t.get("qa_route") or "")
+                t_mode = _infer_turn_mode(t)
+                if qa_route in _META_ROUTES:
+                    if qa_route in ("lang_switch_lingala", "lang_switch_confirmed") and t_mode != target_mode:
+                        break
+                    continue
+                if t_mode != target_mode:
+                    break
+                selected.append(t)
+            selected.reverse()
 
         history: list[ConversationTurn] = []
-        for t in turns:
+        for t in selected:
             u_piv = str(t.get("ttt_fwd_pivot") or t.get("input_ln") or "").strip()
             a_piv = str(t.get("display_answer_pivot") or t.get("final_ln_text") or "").strip()
             if u_piv or a_piv:
@@ -203,6 +447,9 @@ class PipelineService:
         session_id: str,
         turn_record: dict[str, Any],
         persist: bool,
+        session_mode: str | None = None,
+        pending_lang: str | None = None,
+        pending_question: str | None = None,
     ) -> int:
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         record_copy = {**turn_record, "created_at": ts}
@@ -210,12 +457,17 @@ class PipelineService:
             self._prune_ram_sessions_locked()
             sess = self._ram_sessions.get(session_id)
             if sess is None:
+                eff_mode = session_mode or "lingala_voice"
+                eff_pending = pending_lang if pending_lang is not None else ""
                 sess = {
                     "session_id": session_id,
                     "created_at": ts,
                     "updated_at": ts,
                     "pivot_lang": record_copy["pivot_lang"],
                     "intranet_only": bool(record_copy["intranet_only"]),
+                    "session_mode": eff_mode,
+                    "pending_lang": eff_pending,
+                    "pending_question": pending_question or "",
                     "persisted": bool(persist),
                     "turns": [],
                     "_updated_mono": time.monotonic(),
@@ -224,11 +476,23 @@ class PipelineService:
             else:
                 self._ram_sessions.move_to_end(session_id)
                 sess["updated_at"] = ts
-                sess["pivot_lang"] = record_copy["pivot_lang"]
+                if (
+                    str(record_copy.get("mode") or "") != "direct_text"
+                    and session_mode not in ("text_only_fr", "text_only_en")
+                ):
+                    sess["pivot_lang"] = record_copy["pivot_lang"]
                 sess["intranet_only"] = bool(record_copy["intranet_only"])
+                if session_mode is not None:
+                    sess["session_mode"] = session_mode
+                if pending_lang is not None:
+                    sess["pending_lang"] = pending_lang
+                if pending_question is not None:
+                    sess["pending_question"] = pending_question
                 sess["persisted"] = bool(sess.get("persisted") or persist)
                 sess["_updated_mono"] = time.monotonic()
 
+            record_copy["session_mode"] = sess.get("session_mode") or "lingala_voice"
+            record_copy["pending_lang"] = sess.get("pending_lang") or ""
             next_idx = (int(sess["turns"][-1]["turn_index"]) + 1) if sess["turns"] else 1
             record_copy["turn_index"] = next_idx
             sess["turns"].append(record_copy)
@@ -248,12 +512,17 @@ class PipelineService:
             sess = self._ram_sessions.get(session_id)
             if sess is not None:
                 self._ram_sessions.move_to_end(session_id)
+                smode = str(sess.get("session_mode") or "lingala_voice")
+                tts_ok, voice_ok = _mode_capabilities(smode)
                 return {
                     "session_id": sess["session_id"],
                     "created_at": sess["created_at"],
                     "updated_at": sess["updated_at"],
                     "pivot_lang": sess["pivot_lang"],
                     "intranet_only": bool(sess["intranet_only"]),
+                    "session_mode": smode,
+                    "tts_enabled": tts_ok,
+                    "voice_input_enabled": voice_ok,
                     "persisted": bool(sess.get("persisted")),
                     "turns": list(sess["turns"]),
                 }
@@ -265,6 +534,9 @@ class PipelineService:
         removed_ram = False
         with self._session_lock:
             removed_ram = self._ram_sessions.pop(session_id, None) is not None
+            mtx = self._session_mutexes.get(session_id)
+            if mtx is not None and not mtx.locked():
+                self._session_mutexes.pop(session_id, None)
         removed_db = self.store.delete_session(session_id) if self.store is not None else False
         if removed_db and self.sync_manager is not None:
             self.sync_manager.mark_dirty()
@@ -371,6 +643,7 @@ class PipelineService:
             return {
                 "text": asr_out.text,
                 "language": asr_out.language,
+                "language_probability": asr_out.language_probability,
                 "audio_duration_s": asr_out.audio_duration_s,
                 "latency_ms": asr_out.latency_ms,
                 "ffmpeg_ms": ffmpeg_ms,
@@ -399,6 +672,8 @@ class PipelineService:
         audio_contribution_id: int | None = None,
         asr_latency_ms: float | None = None,
         asr_backend: str | None = None,
+        session_mode_override: str | None = None,
+        asr_detected_language: str | None = None,
     ) -> dict[str, Any]:
         cleaned_in = (text_ln or "").strip()
         if not cleaned_in:
@@ -422,15 +697,500 @@ class PipelineService:
         )
         mode = self.cfg.mode
 
-        # Mode Privé (hors-ligne) : jamais persisté sur disque (RAM éphémère uniquement)
+        # Mode Privé (hors-ligne) : jamais persisté sur disque (RAM éphémère uniquement).
+        # On alloue toujours un session_id RAM éphémère si absent pour conserver l'état Oui/Non au tour suivant.
+        active_session_id = session_id or f"sess_{uuid.uuid4().hex[:16]}"
+        with self._get_session_mutex(active_session_id):
+            return self._respond_text_locked(
+                cleaned_in=cleaned_in,
+                t_total=t_total,
+                stages=stages,
+                norm_input_source=norm_input_source,
+                pivot_lang=pivot_lang,
+                mode=mode,
+                active_session_id=active_session_id,
+                intranet_only=intranet_only,
+                consent_save_chat=consent_save_chat,
+                audio_contribution_id=audio_contribution_id,
+                asr_latency_ms=asr_latency_ms,
+                session_mode_override=session_mode_override,
+                asr_detected_language=asr_detected_language,
+            )
+
+    def _respond_text_locked(
+        self,
+        *,
+        cleaned_in: str,
+        t_total: float,
+        stages: list[StageTiming],
+        norm_input_source: str,
+        pivot_lang: str,
+        mode: str,
+        active_session_id: str,
+        intranet_only: bool,
+        consent_save_chat: bool,
+        audio_contribution_id: int | None,
+        asr_latency_ms: float | None,
+        session_mode_override: str | None,
+        asr_detected_language: str | None,
+    ) -> dict[str, Any]:
         should_persist = bool(consent_save_chat and not intranet_only and self.store is not None)
-        active_session_id = session_id or (f"sess_{uuid.uuid4().hex[:16]}" if should_persist else None)
-        history_turns = self._load_session_history(active_session_id) if active_session_id else []
-        history_turns_used = min(len(history_turns), max(0, int(self.cfg.agent.max_history_turns)))
+        engines_snap = self._engines_snapshot()
+
+        current_mode, pending_lang, pending_question = self._get_session_state(active_session_id)
+        if session_mode_override in ("lingala_voice", "text_only_fr", "text_only_en"):
+            current_mode = session_mode_override
+            pending_lang = ""
+            pending_question = ""
+            self._set_session_state(
+                active_session_id,
+                current_mode,
+                pending_lang="",
+                pending_question="",
+                pivot_lang=pivot_lang if mode == "pivot" else "lin_Latn",
+                intranet_only=intranet_only,
+                persist=should_persist,
+            )
+
+        # Normalisation post-ASR pour détection & NLLB sans altérer l'affichage brut de input_text
+        normalized_in = normalize_lingala_asr_text(cleaned_in)
+        detected_input_lang = detect_language(normalized_in)
+        asr_lang_norm = (asr_detected_language or "").strip().lower()[:2]
+        if (
+            detected_input_lang != "ln"
+            and norm_input_source == "voice"
+            and asr_lang_norm in ("fr", "en")
+        ):
+            if detected_input_lang == "unknown" or detected_input_lang != asr_lang_norm:
+                detected_input_lang = asr_lang_norm
+        elif detected_input_lang == "unknown" and asr_lang_norm in ("fr", "en"):
+            detected_input_lang = asr_lang_norm
+        explicit_lang = detect_explicit_language_request(cleaned_in)
+        max_hist_cfg = max(0, int(self.cfg.agent.max_history_turns))
+
+        def _build_instant_response(
+            *,
+            reply_text: str,
+            qa_route: str,
+            new_session_mode: str,
+            response_lang: str,
+            new_pending_lang: str = "",
+            new_pending_question: str = "",
+            confirmation_prompt: dict[str, str] | None = None,
+            spoken_ln_text: str = "",
+        ) -> dict[str, Any]:
+            tts_ok, voice_ok = _mode_capabilities(new_session_mode)
+            total_ms_local = round((time.perf_counter() - t_total) * 1000.0, 2)
+            stages_dicts_local = [asdict(s) for s in stages]
+            t_idx = self._record_session_turn(
+                active_session_id,
+                {
+                    "intranet_only": intranet_only,
+                    "pivot_lang": pivot_lang if mode == "pivot" else "lin_Latn",
+                    "input_source": norm_input_source,
+                    "audio_contribution_id": audio_contribution_id,
+                    "mode": mode,
+                    "config_name": self.cfg.name,
+                    "engines": engines_snap,
+                    "history_turns_used": 0,
+                    "react_steps": 0,
+                    "asr_latency_ms": float(asr_latency_ms or 0.0),
+                    "input_ln": cleaned_in,
+                    "ttt_fwd_pivot": "",
+                    "qa_route": qa_route,
+                    "tool_calls": [],
+                    "display_answer_pivot": reply_text,
+                    "display_answer_ln": reply_text,
+                    "speech_answer_pivot": "",
+                    "final_ln_text": spoken_ln_text,
+                    "audio_filename": None,
+                    "audio_url": None,
+                    "tts_audio_path": None,
+                    "tts_latency_ms": 0.0,
+                    "tts_duration_s": 0.0,
+                    "tts_rtf": 0.0,
+                    "tts_chunks_count": 0,
+                    "tts_backend": "",
+                    "stages": stages_dicts_local,
+                    "source_leaks": [],
+                    "total_latency_ms": total_ms_local,
+                },
+                persist=should_persist,
+                session_mode=new_session_mode,
+                pending_lang=new_pending_lang,
+                pending_question=new_pending_question,
+            )
+            return {
+                "session_id": active_session_id,
+                "turn_index": t_idx,
+                "history_turns_used": 0,
+                "persisted": should_persist,
+                "mode": mode,
+                "pivot_lang": pivot_lang if mode == "pivot" else "lin_Latn",
+                "intranet_only": intranet_only,
+                "input_text": cleaned_in,
+                "ttt_fwd_text": "",
+                "qa_route": qa_route,
+                "react_steps": 0,
+                "tool_calls": [],
+                "display_answer_pivot": reply_text,
+                "display_answer_ln": reply_text,
+                "speech_answer_pivot": "",
+                "final_ln_text": spoken_ln_text,
+                "suggested_follow_up_pivot": "",
+                "suggested_follow_up_ln": "",
+                "source_leaks": [],
+                "stages": stages_dicts_local,
+                "total_latency_ms": total_ms_local,
+                "session_mode": new_session_mode,
+                "response_lang": response_lang,
+                "tts_enabled": tts_ok,
+                "voice_input_enabled": voice_ok,
+                "detected_input_lang": detected_input_lang,
+                "confirmation_prompt": confirmation_prompt,
+            }
+
+        def _run_text_only_direct(question_txt: str, target_mode: str) -> dict[str, Any]:
+            resp_lang = "fr" if target_mode == "text_only_fr" else "en"
+            target_lang_name_direct = "French" if resp_lang == "fr" else "English"
+            tts_ok, voice_ok = _mode_capabilities(target_mode)
+            direct_history = self._load_session_history(active_session_id, target_mode=target_mode)
+            direct_history_used = min(len(direct_history), max_hist_cfg)
+
+            agent_cfg_direct = copy.copy(self.cfg.agent)
+            agent_cfg_direct.reformat_mode = "off"  # Bypass complet de speech_reformat en mode texte seul
+            if intranet_only:
+                agent_cfg_direct.enable_web_search = False
+            mock_tools_direct = agent_cfg_direct.mock_tools or self.cfg.llm.backend == "mock"
+            runner_direct = QAAgentRunner(self.pipe.llm, agent_cfg_direct, mock_tools=mock_tools_direct)
+
+            llm_needs_lock_direct = bool(
+                self.cfg.low_vram_sequential
+                or self.cfg.llm.backend not in ("ollama", "openai_compat", "mock")
+            )
+            if llm_needs_lock_direct:
+                with self._gpu_lock:
+                    qa_direct = runner_direct.answer(
+                        question_txt,
+                        target_lang_name=target_lang_name_direct,
+                        history=direct_history or None,
+                        direct_text_mode=True,
+                    )
+                    if self.cfg.low_vram_sequential:
+                        self.pipe.llm.unload()
+            else:
+                qa_direct = runner_direct.answer(
+                    question_txt,
+                    target_lang_name=target_lang_name_direct,
+                    history=direct_history or None,
+                    direct_text_mode=True,
+                )
+
+            stages.append(
+                StageTiming(
+                    stage="qa_llm",
+                    latency_ms=qa_direct.llm_latency_ms,
+                    backend=qa_direct.backend,
+                    extra={
+                        "route": qa_direct.route,
+                        "react_steps": qa_direct.react_steps,
+                        "ttft_ms": qa_direct.ttft_ms,
+                        "direct_text_lang": resp_lang,
+                    },
+                )
+            )
+            if qa_direct.tool_calls:
+                stages.append(
+                    StageTiming(
+                        stage="qa_tools",
+                        latency_ms=qa_direct.tool_latency_ms,
+                        backend="tools",
+                        extra={"calls": len(qa_direct.tool_calls)},
+                    )
+                )
+
+            disp = qa_direct.display_answer
+            fu = (qa_direct.suggested_follow_up or "").strip()
+            resolved_pivot = pivot_lang if mode == "pivot" else "lin_Latn"
+            total_ms_direct = round((time.perf_counter() - t_total) * 1000.0, 2)
+            stages_dicts_direct = [asdict(s) for s in stages]
+            t_idx = self._record_session_turn(
+                active_session_id,
+                {
+                    "intranet_only": intranet_only,
+                    "pivot_lang": resolved_pivot,
+                    "input_source": norm_input_source,
+                    "audio_contribution_id": audio_contribution_id,
+                    "mode": "direct_text",
+                    "config_name": self.cfg.name,
+                    "engines": engines_snap,
+                    "history_turns_used": direct_history_used,
+                    "react_steps": qa_direct.react_steps,
+                    "asr_latency_ms": float(asr_latency_ms or 0.0),
+                    "input_ln": question_txt,
+                    "ttt_fwd_pivot": question_txt,
+                    "qa_route": qa_direct.route,
+                    "tool_calls": qa_direct.tool_calls,
+                    "display_answer_pivot": disp,
+                    "display_answer_ln": disp,
+                    "speech_answer_pivot": "",
+                    "final_ln_text": "",
+                    "audio_filename": None,
+                    "audio_url": None,
+                    "tts_audio_path": None,
+                    "tts_latency_ms": 0.0,
+                    "tts_duration_s": 0.0,
+                    "tts_rtf": 0.0,
+                    "tts_chunks_count": 0,
+                    "tts_backend": "",
+                    "stages": stages_dicts_direct,
+                    "source_leaks": [],
+                    "total_latency_ms": total_ms_direct,
+                },
+                persist=should_persist,
+                session_mode=target_mode,
+                pending_lang="",
+                pending_question="",
+            )
+            return {
+                "session_id": active_session_id,
+                "turn_index": t_idx,
+                "history_turns_used": direct_history_used,
+                "persisted": should_persist,
+                "mode": "direct_text",
+                "pivot_lang": resolved_pivot,
+                "intranet_only": intranet_only,
+                "input_text": question_txt,
+                "ttt_fwd_text": "",
+                "qa_route": qa_direct.route,
+                "react_steps": qa_direct.react_steps,
+                "tool_calls": qa_direct.tool_calls,
+                "display_answer_pivot": disp,
+                "display_answer_ln": disp,
+                "speech_answer_pivot": "",
+                "final_ln_text": "",
+                "suggested_follow_up_pivot": fu,
+                "suggested_follow_up_ln": fu,
+                "source_leaks": [],
+                "stages": stages_dicts_direct,
+                "total_latency_ms": total_ms_direct,
+                "session_mode": target_mode,
+                "response_lang": resp_lang,
+                "tts_enabled": tts_ok,
+                "voice_input_enabled": voice_ok,
+                "detected_input_lang": detected_input_lang,
+                "confirmation_prompt": None,
+            }
+
+        # --- Machine à états : 1) En attente de confirmation Oui/Non (ou choix Français/English/Non) ---
+        if current_mode == "awaiting_lang_confirm":
+            conf = detect_confirmation(cleaned_in)
+            wants_lingala = detect_return_to_lingala(cleaned_in)
+            chosen_lang = detect_confirmation_language(
+                cleaned_in,
+                infer_from_yes=(pending_lang == "fr_en"),
+            )
+
+            if conf == "no" or wants_lingala:
+                cancel_ln = "Malamu ! Tozali kokoba na mongongo na Lingala. Motuna nini ozali na yango?"
+                return _build_instant_response(
+                    reply_text=cancel_ln,
+                    qa_route="lang_switch_cancelled",
+                    new_session_mode="lingala_voice",
+                    response_lang="ln",
+                    new_pending_lang="",
+                    new_pending_question="",
+                    confirmation_prompt=None,
+                    spoken_ln_text=cancel_ln,
+                )
+
+            resolved_lang: str | None = None
+            if chosen_lang in ("fr", "en"):
+                resolved_lang = chosen_lang
+            elif conf == "yes" and pending_lang in ("fr", "en"):
+                resolved_lang = pending_lang
+
+            if resolved_lang in ("fr", "en"):
+                target_mode = f"text_only_{resolved_lang}"
+                # N'exécute automatiquement pending_question que si elle a été tapée à l'écrit dans cette langue
+                # (jamais une transcription vocale potentiellement déformée issue de pending_lang == "fr_en").
+                if pending_lang in ("fr", "en") and resolved_lang == pending_lang and pending_question.strip():
+                    return _run_text_only_direct(pending_question.strip(), target_mode)
+                confirm_msg = (
+                    "C'est noté, nous continuons en français à l'écrit (sans audio). Quelle est votre question ?"
+                    if resolved_lang == "fr"
+                    else "Got it, let's continue in English text-only (no audio). What is your question?"
+                )
+                return _build_instant_response(
+                    reply_text=confirm_msg,
+                    qa_route="lang_switch_confirmed",
+                    new_session_mode=target_mode,
+                    response_lang=resolved_lang,
+                    new_pending_lang="",
+                    new_pending_question="",
+                    confirmation_prompt=None,
+                    spoken_ln_text="",
+                )
+
+            if detected_input_lang == "ln" and explicit_lang is None:
+                # L'utilisateur a directement écrit/parlé en Lingala -> retour immédiat en lingala_voice
+                current_mode = "lingala_voice"
+                pending_lang = ""
+                pending_question = ""
+                self._set_session_state(
+                    active_session_id,
+                    "lingala_voice",
+                    pending_lang="",
+                    pending_question="",
+                    pivot_lang=pivot_lang if mode == "pivot" else "lin_Latn",
+                    intranet_only=intranet_only,
+                    persist=should_persist,
+                )
+            elif norm_input_source == "voice":
+                # Nouvelle entrée vocale non-Lingala : repose le choix neutre FR / EN / Lingala sans parier
+                re_resp_lang = (
+                    explicit_lang
+                    or (detected_input_lang if detected_input_lang in ("fr", "en") else None)
+                    or (pending_lang if pending_lang in ("fr", "en") else "fr")
+                )
+                msg_text, conf_prompt = _build_lang_confirm_reply(
+                    "fr_en",
+                    norm_input_source,
+                    is_explicit_lang_query=False,
+                )
+                return _build_instant_response(
+                    reply_text=msg_text,
+                    qa_route="lang_confirm_prompt",
+                    new_session_mode="awaiting_lang_confirm",
+                    response_lang=re_resp_lang,
+                    new_pending_lang="fr_en",
+                    new_pending_question="",
+                    confirmation_prompt=conf_prompt,
+                    spoken_ln_text="",
+                )
+            else:
+                # Réponse texte ambiguë ou nouvelle question FR/EN -> repose proprement la confirmation
+                detected_text_lang = explicit_lang or (
+                    detected_input_lang if detected_input_lang in ("fr", "en") else None
+                )
+                if detected_text_lang is None and pending_lang == "fr_en":
+                    msg_text, conf_prompt = _build_lang_confirm_reply(
+                        "fr_en",
+                        "voice",
+                        is_explicit_lang_query=False,
+                    )
+                    return _build_instant_response(
+                        reply_text=msg_text,
+                        qa_route="lang_confirm_prompt",
+                        new_session_mode="awaiting_lang_confirm",
+                        response_lang="fr",
+                        new_pending_lang="fr_en",
+                        new_pending_question="",
+                        confirmation_prompt=conf_prompt,
+                        spoken_ln_text="",
+                    )
+                re_lang = detected_text_lang or (pending_lang if pending_lang in ("fr", "en") else "fr")
+                is_explicit_query = bool(explicit_lang is not None or is_pure_language_meta_query(cleaned_in))
+                new_pq = pending_question if pending_lang == re_lang else ""
+                if is_pure_language_meta_query(cleaned_in):
+                    new_pq = ""
+                elif len(cleaned_in.split()) >= 2:
+                    new_pq = cleaned_in
+                msg_text, conf_prompt = _build_lang_confirm_reply(
+                    re_lang,
+                    norm_input_source,
+                    is_explicit_lang_query=is_explicit_query,
+                )
+                return _build_instant_response(
+                    reply_text=msg_text,
+                    qa_route="lang_confirm_prompt",
+                    new_session_mode="awaiting_lang_confirm",
+                    response_lang=re_lang,
+                    new_pending_lang=re_lang,
+                    new_pending_question=new_pq,
+                    confirmation_prompt=conf_prompt,
+                    spoken_ln_text="",
+                )
+
+        # --- Machine à états : 2) Déjà en mode texte seul FR ou EN ---
+        if current_mode in ("text_only_fr", "text_only_en"):
+            if detect_return_to_lingala(cleaned_in):
+                back_ln = "Malamu ! Tozongi na mode ya mongongo na Lingala. Okoki koloba to kokoma motuna na yo."
+                return _build_instant_response(
+                    reply_text=back_ln,
+                    qa_route="lang_switch_lingala",
+                    new_session_mode="lingala_voice",
+                    response_lang="ln",
+                    new_pending_lang="",
+                    new_pending_question="",
+                    confirmation_prompt=None,
+                    spoken_ln_text=back_ln,
+                )
+            if explicit_lang in ("fr", "en"):
+                switched_mode = f"text_only_{explicit_lang}"
+                if switched_mode != current_mode and is_pure_language_meta_query(cleaned_in):
+                    sw_msg = (
+                        "C'est noté, nous passons en français à l'écrit (sans audio). Quelle est votre question ?"
+                        if explicit_lang == "fr"
+                        else "Got it, let's switch to English text-only (no audio). What is your question?"
+                    )
+                    return _build_instant_response(
+                        reply_text=sw_msg,
+                        qa_route="lang_switch_confirmed",
+                        new_session_mode=switched_mode,
+                        response_lang=explicit_lang,
+                        new_pending_lang="",
+                        new_pending_question="",
+                        confirmation_prompt=None,
+                        spoken_ln_text="",
+                    )
+                current_mode = switched_mode
+            return _run_text_only_direct(cleaned_in, current_mode)
+
+        # --- Machine à états : 3) Mode vocal Lingala par défaut ---
+        trigger_lang = explicit_lang or (detected_input_lang if detected_input_lang in ("fr", "en") else None)
+        if trigger_lang in ("fr", "en") and session_mode_override != "lingala_voice":
+            if norm_input_source == "voice":
+                # En entrée vocale, on ne parie jamais entre FR et EN et on ne stocke pas une transcription ASR
+                # potentiellement déformée dans pending_question.
+                msg_text, conf_prompt = _build_lang_confirm_reply(
+                    "fr_en",
+                    norm_input_source,
+                    is_explicit_lang_query=False,
+                )
+                return _build_instant_response(
+                    reply_text=msg_text,
+                    qa_route="lang_confirm_prompt",
+                    new_session_mode="awaiting_lang_confirm",
+                    response_lang=trigger_lang,
+                    new_pending_lang="fr_en",
+                    new_pending_question="",
+                    confirmation_prompt=conf_prompt,
+                    spoken_ln_text="",
+                )
+            is_explicit_query = bool(explicit_lang is not None or is_pure_language_meta_query(cleaned_in))
+            pending_q = "" if is_pure_language_meta_query(cleaned_in) else cleaned_in
+            msg_text, conf_prompt = _build_lang_confirm_reply(
+                trigger_lang,
+                norm_input_source,
+                is_explicit_lang_query=is_explicit_query,
+            )
+            return _build_instant_response(
+                reply_text=msg_text,
+                qa_route="lang_confirm_prompt",
+                new_session_mode="awaiting_lang_confirm",
+                response_lang=trigger_lang,
+                new_pending_lang=trigger_lang,
+                new_pending_question=pending_q,
+                confirmation_prompt=conf_prompt,
+                spoken_ln_text="",
+            )
 
         # 1) TTT forward (lin -> pivot) — strictement mono-tour (verrou GPU court)
+        history_turns = self._load_session_history(active_session_id, target_mode="lingala_voice")
+        history_turns_used = min(len(history_turns), max_hist_cfg)
         if mode == "pivot":
-            ttt_input_ln = restore_proper_noun_casing(cleaned_in)
+            ttt_input_ln = restore_proper_noun_casing(normalized_in)
             with self._gpu_lock:
                 ttt_f = self.pipe.translator.translate(
                     ttt_input_ln,
@@ -450,7 +1210,7 @@ class PipelineService:
             )
         else:
             ttt_fwd_text = ""
-            qa_question = cleaned_in
+            qa_question = normalized_in
             target_lang_name = "Lingala"
 
         # 2) QA / ReAct — seul l'Agent reçoit le contexte multi-tour (en langue pivot + traces outils compactes).
@@ -571,45 +1331,45 @@ class PipelineService:
         leaks = detect_source_leaks(final_ln_text, pivot_lang=pivot_lang if mode == "pivot" else "lin_Latn")
         total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
         stages_dicts = [asdict(s) for s in stages]
-        engines_snap = self._engines_snapshot()
 
-        turn_index = 1
-        if active_session_id:
-            turn_index = self._record_session_turn(
-                active_session_id,
-                {
-                    "intranet_only": intranet_only,
-                    "pivot_lang": pivot_lang if mode == "pivot" else "lin_Latn",
-                    "input_source": norm_input_source,
-                    "audio_contribution_id": audio_contribution_id,
-                    "mode": mode,
-                    "config_name": self.cfg.name,
-                    "engines": engines_snap,
-                    "history_turns_used": history_turns_used,
-                    "react_steps": qa_out.react_steps,
-                    "asr_latency_ms": float(asr_latency_ms or 0.0),
-                    "input_ln": cleaned_in,
-                    "ttt_fwd_pivot": ttt_fwd_text,
-                    "qa_route": qa_out.route,
-                    "tool_calls": qa_out.tool_calls,
-                    "display_answer_pivot": qa_out.display_answer,
-                    "display_answer_ln": display_answer_ln,
-                    "speech_answer_pivot": speech_clean_pivot,
-                    "final_ln_text": final_ln_text,
-                    "audio_filename": None,
-                    "audio_url": None,
-                    "tts_audio_path": None,
-                    "tts_latency_ms": 0.0,
-                    "tts_duration_s": 0.0,
-                    "tts_rtf": 0.0,
-                    "tts_chunks_count": 0,
-                    "tts_backend": "",
-                    "stages": stages_dicts,
-                    "source_leaks": leaks,
-                    "total_latency_ms": total_ms,
-                },
-                persist=should_persist,
-            )
+        turn_index = self._record_session_turn(
+            active_session_id,
+            {
+                "intranet_only": intranet_only,
+                "pivot_lang": pivot_lang if mode == "pivot" else "lin_Latn",
+                "input_source": norm_input_source,
+                "audio_contribution_id": audio_contribution_id,
+                "mode": mode,
+                "config_name": self.cfg.name,
+                "engines": engines_snap,
+                "history_turns_used": history_turns_used,
+                "react_steps": qa_out.react_steps,
+                "asr_latency_ms": float(asr_latency_ms or 0.0),
+                "input_ln": cleaned_in,
+                "ttt_fwd_pivot": ttt_fwd_text,
+                "qa_route": qa_out.route,
+                "tool_calls": qa_out.tool_calls,
+                "display_answer_pivot": qa_out.display_answer,
+                "display_answer_ln": display_answer_ln,
+                "speech_answer_pivot": speech_clean_pivot,
+                "final_ln_text": final_ln_text,
+                "audio_filename": None,
+                "audio_url": None,
+                "tts_audio_path": None,
+                "tts_latency_ms": 0.0,
+                "tts_duration_s": 0.0,
+                "tts_rtf": 0.0,
+                "tts_chunks_count": 0,
+                "tts_backend": "",
+                "stages": stages_dicts,
+                "source_leaks": leaks,
+                "total_latency_ms": total_ms,
+            },
+            persist=should_persist,
+            session_mode="lingala_voice",
+            pending_lang="",
+            pending_question="",
+        )
 
         return {
             "session_id": active_session_id,
@@ -633,6 +1393,12 @@ class PipelineService:
             "source_leaks": leaks,
             "stages": stages_dicts,
             "total_latency_ms": total_ms,
+            "session_mode": "lingala_voice",
+            "response_lang": "ln",
+            "tts_enabled": True,
+            "voice_input_enabled": True,
+            "detected_input_lang": detected_input_lang,
+            "confirmation_prompt": None,
         }
 
     def synthesize_speech(
@@ -641,6 +1407,20 @@ class PipelineService:
         session_id: str | None = None,
         turn_index: int | None = None,
     ) -> dict[str, Any]:
+        if session_id:
+            smode, _, _ = self._get_session_state(session_id)
+            if smode in ("text_only_fr", "text_only_en", "awaiting_lang_confirm"):
+                return {
+                    "audio_url": None,
+                    "filename": "",
+                    "audio_rel_path": None,
+                    "sample_rate": 16000,
+                    "audio_duration_s": 0.0,
+                    "latency_ms": 0.0,
+                    "rtf": 0.0,
+                    "chunks_count": 0,
+                    "backend": "disabled_text_only",
+                }
         cleaned = (text_ln or "").strip()
         if not cleaned:
             raise ValueError("Le texte à synthétiser est vide.")

@@ -302,6 +302,27 @@ class TestTextClean(unittest.TestCase):
         self.assertEqual(body2, "Simple answer.")
         self.assertEqual(fu2, "")
 
+    def test_extract_follow_up_inline_and_variants(self) -> None:
+        from pipeline.agent import _extract_follow_up
+
+        # FOLLOW_UP collé sur la même ligne (sans \n)
+        for variant in (
+            "Practice daily exercises to reinforce his understanding. FOLLOW_UP: How can we find more resources?",
+            "Practice daily exercises to reinforce his understanding. FOLLOW-UP: How can we find more resources?",
+            "Practice daily exercises to reinforce his understanding. FOLLOW UP: How can we find more resources?",
+            "Practice daily exercises to reinforce his understanding. **FOLLOW_UP:** How can we find more resources?",
+        ):
+            body, fu = _extract_follow_up(variant)
+            self.assertEqual(body, "Practice daily exercises to reinforce his understanding.", msg=variant)
+            self.assertNotIn("FOLLOW", body.upper(), msg=variant)
+            self.assertEqual(fu, "How can we find more resources?", msg=variant)
+
+        # Préserve un item de liste pratique/médical ("2. Follow-up: ...")
+        medical_list = "1. Rest well.\n2. Follow-up: see a doctor if symptoms persist."
+        body_med, fu_med = _extract_follow_up(medical_list)
+        self.assertEqual(body_med, medical_list)
+        self.assertEqual(fu_med, "")
+
 
 class TestToolsAndRouting(unittest.TestCase):
     def test_safe_calculator_and_sandbox(self) -> None:
@@ -348,6 +369,31 @@ class TestToolsAndRouting(unittest.TestCase):
         # Nettoyage des guillemets dans web_search
         ws = web_search('"Amina Diallo PhD"', mock=True)
         self.assertEqual(ws.query, "Amina Diallo PhD")
+
+    def test_route_question_temporal_fixtures_and_private_mode(self) -> None:
+        self.assertEqual(route_question("Who does Chelsea play tomorrow?")["route"], "react_web")
+        self.assertEqual(
+            route_question("Who does Chelsea play tomorrow?", intranet_only=True)["route"],
+            "fast_qa",
+        )
+        self.assertEqual(
+            route_question("Who does Chelsea play tomorrow?", enable_web_search=False)["route"],
+            "fast_qa",
+        )
+        for live_q in (
+            "Who is Chelsea playing tonight?",
+            "Who did Arsenal play yesterday?",
+            "What is Chelsea's next match?",
+            "Show me Premier League fixtures this week",
+            "Contre qui joue Chelsea demain ?",
+            "Quel est le prochain match du PSG ce soir ?",
+            "Quel est le calendrier de la compétition ?",
+        ):
+            self.assertEqual(route_question(live_q)["route"], "react_web", msg=live_q)
+
+        # Questions pures de date/heure restent sur fast_time (non détournées vers react_web)
+        for dt_q in ("what time is it", "what date is tomorrow", "quelle date sommes-nous demain"):
+            self.assertEqual(route_question(dt_q)["route"], "fast_time", msg=dt_q)
 
     def test_agent_auto_web_fallback_on_need_search_and_uncertainty(self) -> None:
         class _ScriptedLLM:
@@ -597,6 +643,586 @@ class TestAudioAndOrchestrator(unittest.TestCase):
         self.assertIsNotNone(recorded_calls[0][1])  # Phase 1 a l'historique pivot
         self.assertEqual(len(recorded_calls[0][1] or []), 4)
         self.assertIsNone(recorded_calls[1][1])  # Phase 2 strictement mono-tour
+
+
+class TestV140LangDetectAndAuditFixes(unittest.TestCase):
+    def test_lang_detect_lingala_first_and_requests(self) -> None:
+        from pipeline.lang_detect import (
+            detect_confirmation,
+            detect_explicit_language_request,
+            detect_language,
+            detect_return_to_lingala,
+            is_pure_language_meta_query,
+        )
+
+        # Zéro faux positif sur Lingala pur & code-switching Kinshasa/Brazzaville
+        for ln_sample in (
+            "capitale ya rdc ezali nini",
+            "mwana azali na fièvre makasi",
+            "nani alongi match ya arsenal na chelsea",
+            "Mwana na ngai ayekoli lelo na kelasi ndenge nini banzete esalaka bilei (photosynthèse)",
+            "mbote",
+            "Na lingi",
+            "sango ya lelo latest weather in Kinshasa",
+        ):
+            self.assertEqual(detect_language(ln_sample), "ln", msg=ln_sample)
+            self.assertIsNone(detect_explicit_language_request(ln_sample), msg=ln_sample)
+
+        # Neutres / mathématiques -> unknown (jamais FR/EN)
+        for neutral in ("test test", "10 + 15", "100**4", "   "):
+            self.assertEqual(detect_language(neutral), "unknown", msg=neutral)
+
+        # Français & anglais clairs
+        for fr_sample in (
+            "qui es tu ?",
+            "tu parles français ?",
+            "Bonjour",
+            "Comment soigner la fièvre ?",
+            "Quelle est la capitale du Gabon ?",
+        ):
+            self.assertEqual(detect_language(fr_sample), "fr", msg=fr_sample)
+
+        for en_sample in (
+            "who are you?",
+            "you speak english then ?",
+            "Hello",
+            "How do I treat a fever?",
+            "What is the capital of Gabon?",
+        ):
+            self.assertEqual(detect_language(en_sample), "en", msg=en_sample)
+
+        # Demandes explicites de langue (FR, EN, ou posées en Lingala)
+        self.assertEqual(detect_explicit_language_request("tu parles français ?"), "fr")
+        self.assertEqual(detect_explicit_language_request("parlons français"), "fr")
+        self.assertEqual(detect_explicit_language_request("olobaka français ?"), "fr")
+        self.assertEqual(detect_explicit_language_request("you speak english then ?"), "en")
+        self.assertEqual(detect_explicit_language_request("can we speak in english?"), "en")
+
+        self.assertTrue(is_pure_language_meta_query("tu parles français ?"))
+        self.assertTrue(is_pure_language_meta_query("you speak english then ?"))
+        self.assertTrue(is_pure_language_meta_query("olobaka français ?"))
+        self.assertFalse(is_pure_language_meta_query("qui es tu ?"))
+        self.assertFalse(is_pure_language_meta_query("quelle est la capitale du Gabon ?"))
+
+        # Confirmations Oui / Non + résolution explicite FR / EN
+        from pipeline.lang_detect import detect_confirmation_language
+
+        for yes_txt in ("oui", "Oui", "ok", "d'accord", "yes", "sure", "français", "english"):
+            self.assertEqual(detect_confirmation(yes_txt), "yes", msg=yes_txt)
+        for no_txt in ("non", "no", "te", "lingala", "Non merci", "no thanks"):
+            self.assertEqual(detect_confirmation(no_txt), "no", msg=no_txt)
+        for fr_choice in ("Français", "français", "french", "oui, français", "Continuer en français (écrit)"):
+            self.assertEqual(detect_confirmation_language(fr_choice), "fr", msg=fr_choice)
+        for en_choice in ("English", "english", "anglais", "yes, english", "Continue in English (text)"):
+            self.assertEqual(detect_confirmation_language(en_choice), "en", msg=en_choice)
+        for neg_choice in ("Non", "No", "Lingala", "non, pas français", "Rester en vocal Lingala"):
+            self.assertIsNone(detect_confirmation_language(neg_choice), msg=neg_choice)
+        self.assertEqual(detect_language("mboka-mokonzi ya rdc"), "ln")
+
+        # Retour en Lingala
+        for ret_txt in (
+            "retour en lingala",
+            "revenir en lingala",
+            "back to lingala",
+            "lingala",
+            "Rester en vocal Lingala",
+            "Stay in Lingala voice",
+        ):
+            self.assertTrue(detect_return_to_lingala(ret_txt), msg=ret_txt)
+        self.assertFalse(detect_return_to_lingala("bonjour comment ça va"))
+
+    def test_backup_v1_audit_fixes(self) -> None:
+        from pipeline.agent import _build_speech_reformat_prompt
+        from pipeline.text_clean import normalize_lingala_asr_text
+
+        # 1. Normalisation post-ASR ciblée (santé, salutations, sport)
+        self.assertEqual(normalize_lingala_asr_text("mwana azali na fie makasi"), "mwana azali na fièvre makasi")
+        self.assertEqual(normalize_lingala_asr_text("fie makasi"), "fièvre makasi")
+        self.assertEqual(normalize_lingala_asr_text("fievre makasi"), "fièvre makasi")
+        self.assertEqual(normalize_lingala_asr_text("mbute ndeko"), "mbote ndeko")
+        self.assertEqual(normalize_lingala_asr_text("Mbute!"), "Mbote!")
+        self.assertEqual(normalize_lingala_asr_text("bote ndeko"), "mbote ndeko")
+        self.assertEqual(
+            normalize_lingala_asr_text("nani alangi match ya arsenal na chelsea"),
+            "nani alongi match ya arsenal na chelsea",
+        )
+        self.assertEqual(
+            normalize_lingala_asr_text("resultats ya match ya lobi bati na arsenal na crystal palace ezalaki nini."),
+            "resultats ya match ya lobi kati na arsenal na crystal palace ezalaki nini.",
+        )
+        # Ne corrompt pas les mots Lingala hors contexte
+        self.assertEqual(normalize_lingala_asr_text("mwana alangi bilamba"), "mwana alangi bilamba")
+        self.assertEqual(normalize_lingala_asr_text("bati na ye ezali malamu"), "bati na ye ezali malamu")
+
+        # Géographie / code-switching : capitale/capital/kapital na|ya -> mboka-mokonzi ya
+        self.assertEqual(
+            normalize_lingala_asr_text("capitale na rdc ezali nini."),
+            "mboka-mokonzi ya rdc ezali nini.",
+        )
+        self.assertEqual(
+            normalize_lingala_asr_text("capital na rdc azala nini."),
+            "mboka-mokonzi ya rdc azala nini.",
+        )
+        self.assertEqual(
+            normalize_lingala_asr_text("Capitale ya Gabon ezali wapi?"),
+            "Mboka-mokonzi ya Gabon ezali wapi?",
+        )
+        self.assertEqual(
+            normalize_lingala_asr_text("kapital ya rdc ezali nini"),
+            "mboka-mokonzi ya rdc ezali nini",
+        )
+        # Ne touche jamais au français / anglais standard ("capitale de", "capital of")
+        self.assertEqual(
+            normalize_lingala_asr_text("Quelle est la capitale de la RDC ?"),
+            "Quelle est la capitale de la RDC ?",
+        )
+        self.assertEqual(
+            normalize_lingala_asr_text("What is the capital of DRC?"),
+            "What is the capital of DRC?",
+        )
+
+        # 2. Verbalisation TTS "24/7", "24h/24", "7j/7" avant division générique
+        v_247 = verbalize_lingala_for_tts("Service ezali 24/7")
+        self.assertIn("ntango nyonso", v_247)
+        self.assertNotIn("kokabola", v_247)
+        self.assertFalse(any(ch.isdigit() for ch in v_247))
+
+        v_combo = verbalize_lingala_for_tts("Ouvert 24h/24 et 7j/7")
+        self.assertIn("ntango nyonso", v_combo)
+        self.assertNotIn("kokabola", v_combo)
+
+        v_77 = verbalize_lingala_for_tts("7j/7")
+        self.assertEqual(v_77, "mikolo nyonso")
+
+        # Division normale toujours intacte
+        self.assertEqual(verbalize_lingala_for_tts("10 / 2"), "zomi kokabola na mibale")
+
+        # 3. Auto-références / questions génériques NE déclenchent JAMAIS react_web
+        for q in (
+            "who is it?",
+            "who is it",
+            "who are you?",
+            "what are you?",
+            "qui es-tu ?",
+            "qui es tu ?",
+            "Bonjour, qui es-tu ?",
+            "ozali nani ?",
+        ):
+            self.assertEqual(route_question(q)["route"], "fast_qa", msg=q)
+
+        # 4. Prompts identité DeepAtomize + préservation multi-parties dans speech_reformat
+        sys_ln = _build_qa_system_prompt("English")
+        self.assertIn("DeepAtomize", sys_ln)
+        self.assertIn("Based on the information provided", sys_ln)
+        sys_fr = _build_qa_system_prompt("French", direct_text_mode=True)
+        self.assertIn("French text-only mode", sys_fr)
+        reformat_p = _build_speech_reformat_prompt("English", 3)
+        self.assertIn("multi-part", reformat_p)
+        self.assertIn("NEVER drop the second part", reformat_p)
+
+    def test_modal_t4_profile_and_syntax(self) -> None:
+        import py_compile
+
+        modal_cfg = load_config(ROOT / "configs" / "modal_t4.yaml")
+        self.assertEqual(modal_cfg.asr.device, "cuda")
+        self.assertEqual(modal_cfg.asr.compute_type, "int8_float16")
+        self.assertTrue(modal_cfg.asr.without_timestamps)
+        self.assertEqual(modal_cfg.asr.language, "ln")
+        self.assertTrue(modal_cfg.asr.model_path.startswith("/mnt/storage/models/"))
+        self.assertEqual(modal_cfg.translator.device, "cuda")
+        self.assertEqual(modal_cfg.translator.compute_type, "int8_float16")
+        self.assertGreaterEqual(modal_cfg.translator.beam_size, 3)
+        self.assertFalse(modal_cfg.translator.fix_mistral_regex)
+        self.assertFalse(modal_cfg.low_vram_sequential)
+        self.assertEqual(modal_cfg.llm.model, "qwen2.5:3b-instruct")
+        self.assertEqual(modal_cfg.tts.backend, "onnx_vits")
+        self.assertEqual(modal_cfg.tts.device, "cpu")
+
+        # Syntaxe Python valide de modal_app.py
+        py_compile.compile(str(ROOT / "modal_app.py"), doraise=True)
+
+    def test_asr_two_pass_conditional_voice_language_detection(self) -> None:
+        from types import SimpleNamespace
+        from pipeline.asr import FasterWhisperASRAdapter
+        from pipeline.config import ASRConfig
+
+        class _FakeWhisperModel:
+            def __init__(
+                self,
+                pass1_text: str,
+                pass2_text: str = "",
+                dl_result: tuple | None = None,
+                dl_raises: bool = False,
+            ) -> None:
+                self.pass1_text = pass1_text
+                self.pass2_text = pass2_text
+                self.dl_result = dl_result
+                self.dl_raises = dl_raises
+                self.transcribe_calls: list[dict] = []
+                self.detect_calls: int = 0
+
+            def transcribe(self, audio, **kwargs):
+                self.transcribe_calls.append(dict(kwargs))
+                lang = kwargs.get("language", "ln")
+                txt = self.pass1_text if len(self.transcribe_calls) == 1 else self.pass2_text
+                seg = SimpleNamespace(text=txt, start=0.0, end=1.2)
+                info = SimpleNamespace(language=lang, language_probability=0.95)
+                return [seg], info
+
+            def detect_language(self, audio):
+                self.detect_calls += 1
+                if self.dl_raises:
+                    raise RuntimeError("LID unavailable")
+                assert self.dl_result is not None
+                return self.dl_result
+
+        audio = np.zeros(16000, dtype=np.float32)
+
+        # 1. Lingala court & long -> strictement 1 passe (0 appel detect_language, 0 ms de surcoût)
+        for ln_txt in ("mbote", "mwana azali na fièvre makasi"):
+            adapter = FasterWhisperASRAdapter(ASRConfig(backend="faster_whisper", language="ln", vad_filter=False))
+            fake = _FakeWhisperModel(pass1_text=ln_txt)
+            adapter._model = fake
+            res = adapter.transcribe(audio, sample_rate=16000)
+            self.assertEqual(res.language, "ln")
+            self.assertEqual(res.text, ln_txt)
+            self.assertEqual(len(fake.transcribe_calls), 1)
+            self.assertEqual(fake.transcribe_calls[0]["language"], "ln")
+            self.assertTrue(fake.transcribe_calls[0]["without_timestamps"])
+            self.assertEqual(fake.detect_calls, 0)
+
+        # 2. Voix française -> Pass 1 non-ln -> LID confirme FR (>=0.50, ln<0.20) -> Pass 2 ciblée FR
+        adapter_fr = FasterWhisperASRAdapter(ASRConfig(backend="faster_whisper", language="ln", vad_filter=False))
+        fake_fr = _FakeWhisperModel(
+            pass1_text="ki e donal tromp",
+            pass2_text="Qui est Donald Trump ?",
+            dl_result=("fr", 0.91, [("fr", 0.91), ("en", 0.05), ("ln", 0.02)]),
+        )
+        adapter_fr._model = fake_fr
+        res_fr = adapter_fr.transcribe(audio, sample_rate=16000)
+        self.assertEqual(res_fr.language, "fr")
+        self.assertEqual(res_fr.text, "Qui est Donald Trump ?")
+        self.assertAlmostEqual(res_fr.language_probability or 0.0, 0.91, places=3)
+        self.assertEqual(fake_fr.detect_calls, 1)
+        self.assertEqual(len(fake_fr.transcribe_calls), 2)
+        self.assertEqual(fake_fr.transcribe_calls[0]["language"], "ln")
+        self.assertEqual(fake_fr.transcribe_calls[1]["language"], "fr")
+        self.assertTrue(fake_fr.transcribe_calls[1]["without_timestamps"])
+
+        # 3. Voix anglaise -> Pass 2 ciblée EN
+        adapter_en = FasterWhisperASRAdapter(ASRConfig(backend="faster_whisper", language="ln", vad_filter=False))
+        fake_en = _FakeWhisperModel(
+            pass1_text="hu iz donal tromp",
+            pass2_text="Who is Donald Trump?",
+            dl_result=("en", 0.88, [("en", 0.88), ("fr", 0.04), ("ln", 0.01)]),
+        )
+        adapter_en._model = fake_en
+        res_en = adapter_en.transcribe(audio, sample_rate=16000)
+        self.assertEqual(res_en.language, "en")
+        self.assertEqual(res_en.text, "Who is Donald Trump?")
+        self.assertEqual(len(fake_en.transcribe_calls), 2)
+        self.assertEqual(fake_en.transcribe_calls[1]["language"], "en")
+
+        # 4. Seuils non satisfaits (ln_prob >= 0.20 ou dl_prob < 0.50) ou exception -> conserve Pass 1 ("ln")
+        for dl_res, raises in (
+            (("fr", 0.72, [("fr", 0.72), ("ln", 0.25)]), False),
+            (("en", 0.42, [("en", 0.42), ("ln", 0.05)]), False),
+            (None, True),
+        ):
+            adapter_safe = FasterWhisperASRAdapter(ASRConfig(backend="faster_whisper", language="ln", vad_filter=False))
+            fake_safe = _FakeWhisperModel(
+                pass1_text="test ambigu",
+                pass2_text="should not run",
+                dl_result=dl_res,
+                dl_raises=raises,
+            )
+            adapter_safe._model = fake_safe
+            res_safe = adapter_safe.transcribe(audio, sample_rate=16000)
+            self.assertEqual(res_safe.language, "ln")
+            self.assertEqual(res_safe.text, "test ambigu")
+            self.assertEqual(len(fake_safe.transcribe_calls), 1)
+
+    def test_lowercase_entity_presearch_and_temporal_grounding_prompts(self) -> None:
+        captured_prompts: list[tuple[str, str]] = []
+
+        class _SpyTemporalLLM:
+            def __init__(self, force_loop: bool = False) -> None:
+                self.force_loop = force_loop
+                self.calls = 0
+
+            def load(self) -> None:
+                return None
+
+            def unload(self) -> None:
+                return None
+
+            def generate(
+                self,
+                user_prompt: str,
+                system_prompt: str | None = None,
+                history: list[dict[str, str]] | None = None,
+            ) -> LLMResult:
+                captured_prompts.append((system_prompt or "", user_prompt))
+                self.calls += 1
+                if self.force_loop and self.calls == 1:
+                    return LLMResult(
+                        text="THOUGHT: checking.\nACTION: web_search | INPUT: Donald Trump current office 2026",
+                        latency_ms=1.0,
+                        backend="spy",
+                    )
+                return LLMResult(
+                    text="FINAL: Donald Trump is the current president of the United States.",
+                    latency_ms=1.0,
+                    backend="spy",
+                )
+
+        # 1. Pré-recherche directe déclenchée même en minuscules ("qui est donald trump", "who is donald trump")
+        cfg = AgentConfig(mode="auto", enable_web_search=True, reformat_mode="off", mock_tools=True, max_react_steps=2)
+        for q_lower in ("qui est donald trump", "who is donald trump"):
+            captured_prompts.clear()
+            spy = _SpyTemporalLLM()
+            ans = QAAgentRunner(spy, cfg, mock_tools=True).answer(q_lower, target_lang_name="French")
+            self.assertEqual(ans.route, "react_web", msg=q_lower)
+            self.assertGreaterEqual(len(ans.tool_calls), 1, msg=q_lower)
+            self.assertEqual(ans.tool_calls[0]["tool"], "web_search", msg=q_lower)
+            self.assertIn("OBSERVATION (web_search):", captured_prompts[0][1], msg=q_lower)
+
+        # 2. Exclusions _RE_SELF_OR_GENERIC_WHO toujours intactes (0 web_search)
+        for self_q in ("who is it", "who are you", "qui es-tu", "ozali nani"):
+            captured_prompts.clear()
+            spy_self = _SpyTemporalLLM()
+            ans_self = QAAgentRunner(spy_self, cfg, mock_tools=True).answer(self_q, target_lang_name="French")
+            self.assertEqual(ans_self.route, "fast_qa", msg=self_q)
+            self.assertEqual(ans_self.tool_calls, [], msg=self_q)
+
+        # 3. Prompts ReAct, QA grounded (has_tool_obs=True) et message final forcé (step == max_react_steps)
+        sys_react = _build_react_system_prompt("French", ["web_search", "calculator"])
+        self.assertIn("outdated", sys_react.lower())
+        self.assertIn("most recent", sys_react.lower())
+        self.assertIn("OBSERVATION", sys_react)
+
+        sys_qa_obs = _build_qa_system_prompt("French", has_tool_obs=True)
+        self.assertIn("outdated", sys_qa_obs.lower())
+        self.assertIn("most recent", sys_qa_obs.lower())
+        self.assertIn("current status", sys_qa_obs.lower())
+
+        captured_prompts.clear()
+        spy_loop = _SpyTemporalLLM(force_loop=True)
+        QAAgentRunner(spy_loop, cfg, mock_tools=True).answer("qui est donald trump", target_lang_name="French")
+        self.assertEqual(len(captured_prompts), 2)
+        final_step_prompt = captured_prompts[1][1]
+        self.assertIn("final step", final_step_prompt.lower())
+        self.assertIn("outdated", final_step_prompt.lower())
+        self.assertIn("most recent", final_step_prompt.lower())
+
+
+class TestNativeToolCallingAndSafetyNet(unittest.TestCase):
+    def test_ollama_chat_with_tools_payload_and_parsing(self) -> None:
+        import io
+        import json
+
+        from pipeline.tools import build_tool_schemas
+
+        captured: list[dict] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            captured.append(payload)
+            body = json.dumps(
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {"name": "web_search", "arguments": {"query": "Chelsea match tomorrow"}},
+                            }
+                        ],
+                    },
+                    "prompt_eval_count": 120,
+                    "eval_count": 18,
+                }
+            )
+            return _FakeResp(body.encode("utf-8"))
+
+        adapter = OllamaLLMAdapter(LLMConfig(backend="ollama", model="qwen2.5:3b-instruct", stream=True))
+        self.assertTrue(adapter.supports_native_tools)
+        schemas = build_tool_schemas(["calculator", "web_search", "current_datetime"])
+        self.assertEqual([s["function"]["name"] for s in schemas], ["calculator", "web_search", "current_datetime"])
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = adapter.chat_with_tools([{"role": "user", "content": "Who does Chelsea play tomorrow?"}], tools=schemas)
+
+        # Quand tools est passé, stream=False est forcé automatiquement pour obtenir message.tool_calls proprement
+        self.assertIs(captured[0]["stream"], False)
+        self.assertEqual(len(captured[0]["tools"]), 3)
+        self.assertEqual(len(res.tool_calls), 1)
+        self.assertEqual(res.tool_calls[0]["function"]["name"], "web_search")
+        self.assertEqual(res.tool_calls[0]["function"]["arguments"]["query"], "Chelsea match tomorrow")
+
+    def test_native_tool_loop_multiturn_calc_web_private_and_uncertainty_net(self) -> None:
+        from pipeline.agent import ConversationTurn, _RE_UNCERTAINTY
+
+        class _NativeMockLLM:
+            supports_native_tools = True
+
+            def __init__(self, responses: list[LLMResult], fallback_reply: str = "Grounded fallback.") -> None:
+                self.responses = list(responses)
+                self.fallback_reply = fallback_reply
+                self.calls: list[dict] = []
+                self.generate_calls: int = 0
+
+            def load(self) -> None:
+                return None
+
+            def unload(self) -> None:
+                return None
+
+            def chat_with_tools(self, messages, tools=None) -> LLMResult:
+                self.calls.append({"messages": list(messages), "tools": tools})
+                idx = min(len(self.calls) - 1, len(self.responses) - 1)
+                return self.responses[idx]
+
+            def generate(self, user_prompt: str, system_prompt: str | None = None, history=None) -> LLMResult:
+                self.generate_calls += 1
+                return LLMResult(text=self.fallback_reply, latency_ms=2.0, backend="native_mock")
+
+        cfg_web = AgentConfig(mode="auto", enable_web_search=True, enable_calculator=True, max_react_steps=3, reformat_mode="off")
+        cfg_priv = AgentConfig(mode="auto", enable_web_search=False, enable_calculator=True, max_react_steps=3, reformat_mode="off")
+
+        # 1. Réponse directe sans outil (salutation / science) -> 0 tool_call, route="fast_qa"
+        llm_direct = _NativeMockLLM([LLMResult(text="Hello! How can I help?", latency_ms=5.0, backend="native_mock")])
+        ans_hi = QAAgentRunner(llm_direct, cfg_web, mock_tools=True).answer("Hi.")
+        self.assertEqual(ans_hi.route, "fast_qa")
+        self.assertEqual(ans_hi.tool_calls, [])
+        self.assertEqual(ans_hi.react_steps, 0)
+        self.assertEqual(len(llm_direct.calls), 1)
+        self.assertEqual([t["function"]["name"] for t in llm_direct.calls[0]["tools"]], ["calculator", "web_search", "current_datetime"])
+
+        # 2. Appel natif calculator -> route="fast_calc" + 550
+        llm_calc = _NativeMockLLM(
+            [
+                LLMResult(
+                    text="",
+                    latency_ms=4.0,
+                    backend="native_mock",
+                    tool_calls=[{"id": "c1", "function": {"name": "calculator", "arguments": {"expression": "125 * 4 + 50"}}}],
+                ),
+                LLMResult(text="The result is 550.", latency_ms=4.0, backend="native_mock"),
+            ]
+        )
+        ans_calc = QAAgentRunner(llm_calc, cfg_web, mock_tools=True).answer("What is 125 * 4 + 50?")
+        self.assertEqual(ans_calc.route, "fast_calc")
+        self.assertEqual(len(ans_calc.tool_calls), 1)
+        self.assertEqual(ans_calc.tool_calls[0]["tool"], "calculator")
+        self.assertEqual(ans_calc.tool_calls[0]["output_preview"], "550")
+        self.assertEqual(ans_calc.display_answer, "The result is 550.")
+
+        # 3. Multi-tour + appel natif web_search -> historique transmis + message role="tool"
+        history = [ConversationTurn(user_pivot="Tell me about Chelsea.", assistant_pivot="Chelsea is a football club in London.")]
+        llm_web = _NativeMockLLM(
+            [
+                LLMResult(
+                    text="",
+                    latency_ms=6.0,
+                    backend="native_mock",
+                    tool_calls=[{"id": "w1", "function": {"name": "web_search", "arguments": {"query": "Chelsea match tomorrow"}}}],
+                ),
+                LLMResult(text="Chelsea plays tomorrow against Arsenal.\nFOLLOW_UP: What time is kickoff?", latency_ms=5.0, backend="native_mock"),
+            ]
+        )
+        ans_web = QAAgentRunner(llm_web, cfg_web, mock_tools=True).answer("Who do they play tomorrow?", history=history)
+        self.assertEqual(ans_web.route, "react_web")
+        self.assertEqual(ans_web.react_steps, 2)
+        self.assertEqual(ans_web.tool_calls[0]["tool"], "web_search")
+        self.assertEqual(ans_web.display_answer, "Chelsea plays tomorrow against Arsenal.")
+        self.assertEqual(ans_web.suggested_follow_up, "What time is kickoff?")
+        # Vérifie présence historique + role="tool" dans le 2e appel
+        roles_step2 = [m["role"] for m in llm_web.calls[1]["messages"]]
+        self.assertEqual(roles_step2, ["system", "user", "assistant", "user", "assistant", "tool"])
+        self.assertEqual(llm_web.calls[1]["messages"][-1]["tool_name"], "web_search")
+
+        # 4. Mode privé (enable_web_search=False) -> web_search absent des schémas tools ET 0 appel web même sur refus temps réel
+        llm_priv = _NativeMockLLM(
+            [LLMResult(text="I don't have real-time information while offline.", latency_ms=4.0, backend="native_mock")]
+        )
+        ans_priv = QAAgentRunner(llm_priv, cfg_priv, mock_tools=True).answer("Who does Chelsea play tomorrow?")
+        self.assertEqual(ans_priv.route, "fast_qa")
+        self.assertEqual(ans_priv.tool_calls, [])
+        sent_tool_names = [t["function"]["name"] for t in llm_priv.calls[0]["tools"]]
+        self.assertNotIn("web_search", sent_tool_names)
+        self.assertIn("calculator", sent_tool_names)
+        self.assertEqual(llm_priv.generate_calls, 0)
+
+        # 5. Filet Étape 1 (_RE_UNCERTAINTY) actif même en voie native si le modèle répond "I don't have real-time information" sans tool_call
+        llm_refusal = _NativeMockLLM(
+            [LLMResult(text="I don't have real-time information. Please check the official website.", latency_ms=4.0, backend="native_mock")],
+            fallback_reply="Chelsea plays tomorrow at 20:00.",
+        )
+        ans_fb = QAAgentRunner(llm_refusal, cfg_web, mock_tools=True).answer("Who does Chelsea play tomorrow?")
+        self.assertEqual(ans_fb.route, "fast_qa_web_fallback")
+        self.assertEqual(len(ans_fb.tool_calls), 1)
+        self.assertEqual(ans_fb.tool_calls[0]["tool"], "web_search")
+        self.assertEqual(ans_fb.display_answer, "Chelsea plays tomorrow at 20:00.")
+
+        # 6. Vérification regex _RE_UNCERTAINTY : capture les refus temps réel / fausses recherches, 0 faux positif
+        for refusal in (
+            "I don't have real-time information about matches.",
+            "I cannot provide live updates or latest scores.",
+            "Please check the official website for fixtures.",
+            "Je n'ai pas accès aux informations en temps réel.",
+            "I couldn't find the specific match results for Arsenal vs Crystal Palace using the available search results.",
+            "No confirmed match results were available.",
+        ):
+            self.assertIsNotNone(_RE_UNCERTAINTY.search(refusal), msg=refusal)
+        for normal in (
+            "Photosynthesis is how plants live and produce energy.",
+            "Drink plenty of clean water and rest.",
+        ):
+            self.assertIsNone(_RE_UNCERTAINTY.search(normal), msg=normal)
+
+    def test_prompts_and_schema_include_today_tomorrow_and_date_rules(self) -> None:
+        import datetime
+        from pipeline.agent import (
+            _build_native_tools_system_prompt,
+            _build_qa_system_prompt,
+            _build_react_system_prompt,
+            _date_context,
+        )
+        from pipeline.tools import _format_calendar_date, build_tool_schemas
+
+        today = datetime.date.today()
+        yesterday = today - datetime.timedelta(days=1)
+        tomorrow = today + datetime.timedelta(days=1)
+        date_ctx, _ = _date_context()
+        self.assertIn(f"Yesterday is {yesterday.isoformat()}", date_ctx)
+        self.assertIn(f"Today is {today.isoformat()}", date_ctx)
+        self.assertIn(f"Tomorrow is {tomorrow.isoformat()}", date_ctx)
+
+        native_prompt = _build_native_tools_system_prompt("English", ["calculator", "web_search", "current_datetime"])
+        self.assertIn("using the available search results", native_prompt)
+        for prompt in (
+            native_prompt,
+            _build_qa_system_prompt("English", allow_need_search=True),
+            _build_qa_system_prompt("English", has_tool_obs=True),
+            _build_react_system_prompt("English", ["calculator", "web_search", "current_datetime"]),
+        ):
+            self.assertIn(f"Yesterday is {yesterday.isoformat()}", prompt)
+            self.assertIn(f"Today is {today.isoformat()}", prompt)
+            self.assertIn(f"Tomorrow is {tomorrow.isoformat()}", prompt)
+        ws_schema = build_tool_schemas(["web_search"])[0]
+        q_desc = ws_schema["function"]["parameters"]["properties"]["query"]["description"]
+        self.assertIn(_format_calendar_date(yesterday), q_desc)
+        self.assertIn(_format_calendar_date(today), q_desc)
+        self.assertIn(_format_calendar_date(tomorrow), q_desc)
 
 
 if __name__ == "__main__":

@@ -803,6 +803,595 @@ class TestFastAPIBackend(unittest.TestCase):
                 self.assertEqual(sy.status_code, 200)
                 self.assertTrue((backup_mount / "outputs" / "api" / sy.json()["filename"]).is_file())
 
+    def test_fr_en_text_only_state_machine_and_tts_guard(self) -> None:
+        with self.client as c:
+            # 1) consent_save_chat=False & aucun session_id fourni : session RAM éphémère allouée automatiquement
+            r1 = c.post(
+                "/api/respond",
+                json={"text": "qui es tu ?", "consent_save_chat": False},
+            )
+            self.assertEqual(r1.status_code, 200)
+            d1 = r1.json()
+            sid = d1["session_id"]
+            self.assertIsNotNone(sid)
+            self.assertFalse(d1["persisted"])
+            self.assertEqual(d1["session_mode"], "awaiting_lang_confirm")
+            self.assertEqual(d1["response_lang"], "fr")
+            self.assertFalse(d1["tts_enabled"])
+            self.assertTrue(d1["voice_input_enabled"])
+            self.assertEqual(d1["detected_input_lang"], "fr")
+            self.assertEqual(d1["final_ln_text"], "")
+            self.assertEqual(d1["qa_route"], "lang_confirm_prompt")
+            self.assertEqual(d1["stages"], [])  # 0 LLM, 0 NLLB, 0 TTS
+            self.assertIsNotNone(d1["confirmation_prompt"])
+            self.assertEqual(d1["confirmation_prompt"]["target_lang"], "fr")
+            self.assertEqual(d1["confirmation_prompt"]["target_mode"], "text_only_fr")
+            self.assertEqual(d1["confirmation_prompt"]["yes_value"], "Oui")
+            self.assertEqual(d1["confirmation_prompt"]["no_value"], "Non")
+
+            # Filet serveur TTS actif dès awaiting_lang_confirm
+            sy_wait = c.post("/api/synthesize", json={"text": "Bonjour", "session_id": sid})
+            self.assertEqual(sy_wait.status_code, 200)
+            self.assertEqual(sy_wait.json()["backend"], "disabled_text_only")
+            self.assertIsNone(sy_wait.json()["audio_url"])
+
+            # 2) Confirmation "Oui" -> bascule text_only_fr + réponse immédiate à pending_question ("qui es tu ?")
+            r2 = c.post(
+                "/api/respond",
+                json={"text": "Oui", "session_id": sid, "consent_save_chat": False},
+            )
+            self.assertEqual(r2.status_code, 200)
+            d2 = r2.json()
+            self.assertEqual(d2["session_mode"], "text_only_fr")
+            self.assertEqual(d2["response_lang"], "fr")
+            self.assertFalse(d2["tts_enabled"])
+            self.assertFalse(d2["voice_input_enabled"])
+            self.assertEqual(d2["final_ln_text"], "")
+            self.assertTrue(d2["display_answer_ln"])
+            self.assertIsNone(d2["confirmation_prompt"])
+            stage_names_2 = [s["stage"] for s in d2["stages"]]
+            self.assertIn("qa_llm", stage_names_2)
+            self.assertNotIn("ttt_fwd", stage_names_2)
+            self.assertNotIn("ttt_bwd", stage_names_2)
+            self.assertNotIn("speech_reformat", stage_names_2)
+
+            # Filet serveur TTS actif en text_only_fr
+            sy_fr = c.post("/api/synthesize", json={"text": d2["display_answer_ln"], "session_id": sid})
+            self.assertEqual(sy_fr.status_code, 200)
+            self.assertEqual(sy_fr.json()["backend"], "disabled_text_only")
+            self.assertIsNone(sy_fr.json()["audio_url"])
+            self.assertEqual(sy_fr.json()["filename"], "")
+
+            # GET /api/sessions/{sid} expose session_mode, tts_enabled, voice_input_enabled
+            sess_resp = c.get(f"/api/sessions/{sid}")
+            self.assertEqual(sess_resp.status_code, 200)
+            sdata = sess_resp.json()
+            self.assertEqual(sdata["session_mode"], "text_only_fr")
+            self.assertFalse(sdata["tts_enabled"])
+            self.assertFalse(sdata["voice_input_enabled"])
+
+            # 3) Tour suivi multi-tour en français (toujours sans NLLB ni TTS)
+            r3 = c.post(
+                "/api/respond",
+                json={"text": "Et quelle est la capitale du Gabon ?", "session_id": sid, "consent_save_chat": False},
+            )
+            self.assertEqual(r3.status_code, 200)
+            d3 = r3.json()
+            self.assertEqual(d3["session_mode"], "text_only_fr")
+            self.assertEqual(d3["response_lang"], "fr")
+            self.assertGreaterEqual(d3["history_turns_used"], 1)
+            self.assertFalse(d3["tts_enabled"])
+            self.assertFalse(d3["voice_input_enabled"])
+            self.assertEqual(d3["final_ln_text"], "")
+
+            # 4) Retour explicite en Lingala -> lingala_voice, tts_enabled=True, voice_input_enabled=True
+            r4 = c.post(
+                "/api/respond",
+                json={"text": "retour en lingala", "session_id": sid, "consent_save_chat": False},
+            )
+            self.assertEqual(r4.status_code, 200)
+            d4 = r4.json()
+            self.assertEqual(d4["session_mode"], "lingala_voice")
+            self.assertEqual(d4["response_lang"], "ln")
+            self.assertTrue(d4["tts_enabled"])
+            self.assertTrue(d4["voice_input_enabled"])
+            self.assertTrue(d4["final_ln_text"])
+
+            # 5) Cas méta-requête ("tu parles français ?") + "Oui" -> confirmation sans appel LLM
+            r_meta = c.post("/api/respond", json={"text": "tu parles français ?"})
+            self.assertEqual(r_meta.status_code, 200)
+            sid_meta = r_meta.json()["session_id"]
+            self.assertEqual(r_meta.json()["session_mode"], "awaiting_lang_confirm")
+            r_meta_yes = c.post("/api/respond", json={"text": "Oui", "session_id": sid_meta})
+            self.assertEqual(r_meta_yes.status_code, 200)
+            self.assertEqual(r_meta_yes.json()["session_mode"], "text_only_fr")
+            self.assertEqual(r_meta_yes.json()["qa_route"], "lang_switch_confirmed")
+            self.assertEqual(r_meta_yes.json()["stages"], [])
+
+            # 6) Cas EN + "Non" -> retour immédiat en lingala_voice
+            r_en = c.post("/api/respond", json={"text": "you speak english then ?"})
+            self.assertEqual(r_en.status_code, 200)
+            sid_en = r_en.json()["session_id"]
+            self.assertEqual(r_en.json()["session_mode"], "awaiting_lang_confirm")
+            self.assertEqual(r_en.json()["confirmation_prompt"]["target_lang"], "en")
+            r_en_no = c.post("/api/respond", json={"text": "No", "session_id": sid_en})
+            self.assertEqual(r_en_no.status_code, 200)
+            self.assertEqual(r_en_no.json()["session_mode"], "lingala_voice")
+            self.assertEqual(r_en_no.json()["response_lang"], "ln")
+            self.assertTrue(r_en_no.json()["tts_enabled"])
+
+            # 7) Cas voix (input_source="voice") non-Lingala -> message bilingue neutre + 3 choix ; puis réponse directe en Lingala
+            r_voice_fr = c.post(
+                "/api/respond",
+                json={"text": "Bonjour, comment ça va ?", "input_source": "voice"},
+            )
+            self.assertEqual(r_voice_fr.status_code, 200)
+            d_vf = r_voice_fr.json()
+            self.assertEqual(d_vf["session_mode"], "awaiting_lang_confirm")
+            self.assertIn("vocaux", d_vf["display_answer_ln"].lower())
+            self.assertEqual(d_vf["confirmation_prompt"]["target_lang"], "fr_en")
+            # Utilisateur parle directement en Lingala au tour suivant -> reprise normale en lingala_voice
+            r_voice_ln = c.post(
+                "/api/respond",
+                json={
+                    "text": "Mbote, mwana azali na fie makasi",
+                    "session_id": d_vf["session_id"],
+                    "input_source": "voice",
+                },
+            )
+            self.assertEqual(r_voice_ln.status_code, 200)
+            d_vln = r_voice_ln.json()
+            self.assertEqual(d_vln["session_mode"], "lingala_voice")
+            self.assertEqual(d_vln["response_lang"], "ln")
+            self.assertTrue(d_vln["tts_enabled"])
+            self.assertTrue(d_vln["final_ln_text"])
+
+            # 8) session_mode_override + Mode Privé (intranet_only=True) en text_only_fr : 0 Web, 0 disque
+            r_priv_fr = c.post(
+                "/api/respond",
+                json={
+                    "text": "Quelle est la météo aujourd'hui à Kinshasa ?",
+                    "session_mode_override": "text_only_fr",
+                    "intranet_only": True,
+                    "consent_save_chat": True,
+                },
+            )
+            self.assertEqual(r_priv_fr.status_code, 200)
+            d_pf = r_priv_fr.json()
+            self.assertEqual(d_pf["session_mode"], "text_only_fr")
+            self.assertFalse(d_pf["persisted"])
+            self.assertFalse(d_pf["tts_enabled"])
+            for tc_call in d_pf["tool_calls"]:
+                self.assertFalse(tc_call["tool"] == "web_search" and tc_call["ok"])
+
+    def test_modal_on_persist_sync_hook_and_session_mode_persistence(self) -> None:
+        import os as _os
+        from unittest.mock import patch
+
+        sync_calls: list[int] = []
+        backup_mount = self.tmp_dir / "modal_vol_mount"
+        db1 = self.tmp_dir / "m1" / "app.db"
+        db2 = self.tmp_dir / "m2" / "app.db"
+        sid = "modal_sess_123456"
+
+        with patch.dict(_os.environ, {"PERSIST_SYNC_IMMEDIATE": "true"}, clear=False):
+            app1 = create_app(
+                config_path=ROOT / "configs" / "mock_dryrun.yaml",
+                db_path=db1,
+                audio_out_dir=self.tmp_dir / "audio_m1",
+                warmup_on_start=False,
+                persist_backup_dir=backup_mount,
+                on_persist_sync=lambda: sync_calls.append(1),
+            )
+            with TestClient(app1) as tc1:
+                r1 = tc1.post(
+                    "/api/respond",
+                    json={"text": "Hello, how are you?", "session_id": sid, "consent_save_chat": True},
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["session_mode"], "awaiting_lang_confirm")
+                r2 = tc1.post(
+                    "/api/respond",
+                    json={"text": "Yes", "session_id": sid, "consent_save_chat": True},
+                )
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(r2.json()["session_mode"], "text_only_en")
+            self.assertGreaterEqual(len(sync_calls), 2)
+
+            # Redémarrage conteneur vierge : restaure session_mode="text_only_en" depuis backups/app.db
+            app2 = create_app(
+                config_path=ROOT / "configs" / "mock_dryrun.yaml",
+                db_path=db2,
+                audio_out_dir=self.tmp_dir / "audio_m2",
+                warmup_on_start=False,
+                persist_backup_dir=backup_mount,
+            )
+            with TestClient(app2) as tc2:
+                sess = tc2.get(f"/api/sessions/{sid}")
+                self.assertEqual(sess.status_code, 200)
+                self.assertEqual(sess.json()["session_mode"], "text_only_en")
+                self.assertFalse(sess.json()["tts_enabled"])
+                self.assertFalse(sess.json()["voice_input_enabled"])
+                sy_blocked = tc2.post("/api/synthesize", json={"text": "Hello", "session_id": sid})
+                self.assertEqual(sy_blocked.status_code, 200)
+                self.assertEqual(sy_blocked.json()["backend"], "disabled_text_only")
+
+    def test_session_mutex_serializes_same_session_and_isolates_others(self) -> None:
+        import concurrent.futures
+        import time as _time
+        from backend.service import PipelineService
+        from pipeline.llm import LLMResult
+
+        svc = PipelineService(
+            config_path=ROOT / "configs" / "mock_dryrun.yaml",
+            audio_out_dir=self.tmp_dir / "audio_mutex",
+        )
+        sid = "mutex_sess_001"
+        other_sid = "mutex_sess_002"
+        call_order: list[str] = []
+
+        orig_generate = svc.pipe.llm.generate
+
+        def _slow_first_generate(user_prompt: str, system_prompt: str | None = None, history=None) -> LLMResult:
+            if "question_one" in user_prompt:
+                call_order.append("start_1")
+                _time.sleep(0.15)
+                call_order.append("end_1")
+            elif "question_two" in user_prompt:
+                call_order.append("start_2")
+            elif "other_session" in user_prompt:
+                call_order.append("other_ran")
+            return orig_generate(user_prompt, system_prompt=system_prompt, history=history)
+
+        svc.pipe.llm.generate = _slow_first_generate  # type: ignore[method-assign]
+
+        def _run_req(text: str, target_sid: str, delay_s: float = 0.0) -> dict:
+            if delay_s > 0:
+                _time.sleep(delay_s)
+            return svc.respond_text(
+                text_ln=text,
+                session_id=target_sid,
+                session_mode_override="text_only_en" if target_sid == other_sid else None,
+            )
+
+        # Met d'abord sid en text_only_en pour éviter les étapes NLLB et isoler le verrou de session
+        svc.respond_text("Init", session_id=sid, session_mode_override="text_only_en")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(_run_req, "This is question_one", sid, 0.0)
+            f2 = pool.submit(_run_req, "This is question_two", sid, 0.03)
+            f_other = pool.submit(_run_req, "This is other_session", other_sid, 0.03)
+            r1 = f1.result(timeout=5.0)
+            r2 = f2.result(timeout=5.0)
+            r_other = f_other.result(timeout=5.0)
+
+        # Ordre strict sur le même session_id : turn 2 puis turn 3, jamais inversé
+        self.assertEqual(r1["turn_index"], 2)
+        self.assertEqual(r2["turn_index"], 3)
+        self.assertEqual(r2["history_turns_used"], 2)
+        self.assertLess(call_order.index("end_1"), call_order.index("start_2"))
+        # L'autre session a pu s'exécuter pendant que sid était verrouillée (pas de blocage inter-sessions)
+        self.assertEqual(r_other["turn_index"], 1)
+        self.assertLess(call_order.index("other_ran"), call_order.index("end_1"))
+
+    def test_mode_switch_history_isolation_and_asr_detected_language_handoff(self) -> None:
+        from backend.service import PipelineService
+        from pipeline.llm import LLMResult
+
+        svc = PipelineService(
+            config_path=ROOT / "configs" / "mock_dryrun.yaml",
+            audio_out_dir=self.tmp_dir / "audio_iso",
+        )
+        recorded_histories: list[tuple[str, list | None]] = []
+
+        def _spy_generate(user_prompt: str, system_prompt: str | None = None, history=None) -> LLMResult:
+            recorded_histories.append((user_prompt, list(history) if history is not None else None))
+            return LLMResult(text="Réponse de test claire.", latency_ms=1.0, backend="spy")
+
+        svc.pipe.llm.generate = _spy_generate  # type: ignore[method-assign]
+        sid = "iso_sess_123456"
+
+        # 1. Tour vocal Lingala bruité initial
+        r_ln = svc.respond_text(
+            text_ln="Mbote ndeko, mwana azali na fie makasi",
+            session_id=sid,
+            input_source="voice",
+        )
+        self.assertEqual(r_ln["session_mode"], "lingala_voice")
+        self.assertEqual(r_ln["turn_index"], 1)
+
+        # 2. Tour vocal détecté en FR par Pass 2 ASR (phrase courte neutre -> asr_detected_language="fr")
+        r_prompt = svc.respond_text(
+            text_ln="Donald Trump ?",
+            session_id=sid,
+            input_source="voice",
+            asr_detected_language="fr",
+        )
+        self.assertEqual(r_prompt["session_mode"], "awaiting_lang_confirm")
+        self.assertEqual(r_prompt["response_lang"], "fr")
+        self.assertEqual(r_prompt["detected_input_lang"], "fr")
+        self.assertIsNotNone(r_prompt["confirmation_prompt"])
+        self.assertEqual(r_prompt["confirmation_prompt"]["target_lang"], "fr_en")
+        self.assertEqual(r_prompt["confirmation_prompt"]["alt_yes_label"], "Continue in English (text)")
+
+        # 3. Confirmation "Français" après déclenchement vocal -> bascule propre SANS réexécuter la transcription ASR
+        recorded_histories.clear()
+        r_sw = svc.respond_text(text_ln="Français", session_id=sid)
+        self.assertEqual(r_sw["session_mode"], "text_only_fr")
+        self.assertEqual(r_sw["qa_route"], "lang_switch_confirmed")
+        self.assertEqual(r_sw["stages"], [])
+        self.assertEqual(recorded_histories, [])
+
+        # 4. 1er vrai tour FR tapé : AUCUN ancien tour Lingala injecté dans history !
+        r_fr1 = svc.respond_text(text_ln="Qui est Donald Trump ?", session_id=sid)
+        self.assertEqual(r_fr1["session_mode"], "text_only_fr")
+        self.assertEqual(r_fr1["input_text"], "Qui est Donald Trump ?")
+        self.assertEqual(r_fr1["history_turns_used"], 0)
+        self.assertTrue(recorded_histories)
+        self.assertIsNone(recorded_histories[0][1])
+
+        # 5. 2e tour consécutif en FR -> vrai multi-tour FR conservé (1 tour FR, 0 tour Lingala)
+        recorded_histories.clear()
+        r_fr2 = svc.respond_text(text_ln="Et quel est son âge ?", session_id=sid)
+        self.assertEqual(r_fr2["session_mode"], "text_only_fr")
+        self.assertEqual(r_fr2["history_turns_used"], 1)
+        self.assertTrue(recorded_histories)
+        hist_passed = recorded_histories[0][1]
+        self.assertIsNotNone(hist_passed)
+        assert hist_passed is not None
+        self.assertEqual(len(hist_passed), 2)  # 1 user + 1 assistant du tour FR1 uniquement
+        self.assertIn("Donald Trump", hist_passed[0]["content"])
+        self.assertNotIn("Mbote", " ".join(m["content"] for m in hist_passed))
+
+        # 6. Même isolation d'historique lorsque la bascule est déclenchée au clavier (réponse immédiate à pending_question)
+        sid_kb = "iso_kb_sess_654"
+        svc.respond_text(text_ln="Mbote ndeko, mwana azali na fie makasi", session_id=sid_kb, input_source="voice")
+        r_kb_prompt = svc.respond_text(text_ln="Qui est Donald Trump ?", session_id=sid_kb, input_source="text")
+        self.assertEqual(r_kb_prompt["confirmation_prompt"]["target_lang"], "fr")
+        self.assertNotIn("alt_yes_label", r_kb_prompt["confirmation_prompt"])
+        recorded_histories.clear()
+        r_kb_yes = svc.respond_text(text_ln="Oui", session_id=sid_kb, input_source="text")
+        self.assertEqual(r_kb_yes["session_mode"], "text_only_fr")
+        self.assertEqual(r_kb_yes["input_text"], "Qui est Donald Trump ?")
+        self.assertEqual(r_kb_yes["history_turns_used"], 0)
+        self.assertIsNone(recorded_histories[0][1])
+
+    def test_natural_lang_confirm_wording_three_cases_and_transitions(self) -> None:
+        with self.client as c:
+            # Cas 2 (FR écrit direct) : ne commence PAS par "Oui," et n'inclut pas "Répondez **Oui**"
+            r_direct_fr = c.post("/api/respond", json={"text": "qui est donald trump"})
+            self.assertEqual(r_direct_fr.status_code, 200)
+            d_df = r_direct_fr.json()
+            self.assertEqual(d_df["session_mode"], "awaiting_lang_confirm")
+            self.assertFalse(d_df["display_answer_ln"].startswith("Oui,"))
+            self.assertTrue(d_df["display_answer_ln"].startswith("Je vois que vous m'écrivez en français."))
+            self.assertNotIn("Répondez **Oui**", d_df["display_answer_ln"])
+            self.assertEqual(d_df["confirmation_prompt"]["yes_label"], "Continuer en français (écrit)")
+            self.assertEqual(d_df["confirmation_prompt"]["no_label"], "Rester en vocal Lingala")
+            self.assertEqual(d_df["confirmation_prompt"]["yes_value"], "Oui")
+            self.assertEqual(d_df["confirmation_prompt"]["no_value"], "Non")
+
+            # Cas 1 (FR méta-question explicite) : commence bien par "Oui,"
+            r_meta_fr = c.post("/api/respond", json={"text": "tu parles français ?"})
+            self.assertEqual(r_meta_fr.status_code, 200)
+            d_mf = r_meta_fr.json()
+            self.assertTrue(d_mf["display_answer_ln"].startswith("Oui,"))
+            self.assertIn("nous pouvons continuer cette discussion en français à l'écrit", d_mf["display_answer_ln"])
+            self.assertNotIn("Répondez **Oui**", d_mf["display_answer_ln"])
+            # Confirmation "Oui" sans pending_question -> message fluide FR
+            r_meta_fr_yes = c.post("/api/respond", json={"text": "Oui", "session_id": d_mf["session_id"]})
+            self.assertEqual(r_meta_fr_yes.status_code, 200)
+            self.assertEqual(
+                r_meta_fr_yes.json()["display_answer_ln"],
+                "C'est noté, nous continuons en français à l'écrit (sans audio). Quelle est votre question ?",
+            )
+            # Retour en Lingala -> message fluide LN
+            r_back_ln = c.post("/api/respond", json={"text": "retour en lingala", "session_id": d_mf["session_id"]})
+            self.assertEqual(r_back_ln.status_code, 200)
+            self.assertEqual(
+                r_back_ln.json()["display_answer_ln"],
+                "Malamu ! Tozongi na mode ya mongongo na Lingala. Okoki koloba to kokoma motuna na yo.",
+            )
+
+            # Cas 3 (vocal non-Lingala au micro) -> formulation bilingue neutre FR/EN + 3 choix
+            r_voice_fr = c.post("/api/respond", json={"text": "Bonjour, comment ça va ?", "input_source": "voice"})
+            self.assertEqual(r_voice_fr.status_code, 200)
+            d_vf = r_voice_fr.json()
+            self.assertFalse(d_vf["display_answer_ln"].startswith("Oui,"))
+            self.assertTrue(
+                d_vf["display_answer_ln"].startswith("Je perçois que vous parlez en français ou en anglais.")
+            )
+            self.assertIn("I noticed you spoke in English or French.", d_vf["display_answer_ln"])
+            self.assertNotIn("Répondez **Oui**", d_vf["display_answer_ln"])
+            self.assertEqual(d_vf["confirmation_prompt"]["target_lang"], "fr_en")
+            self.assertEqual(d_vf["confirmation_prompt"]["yes_value"], "Français")
+            self.assertEqual(d_vf["confirmation_prompt"]["alt_yes_label"], "Continue in English (text)")
+            self.assertEqual(d_vf["confirmation_prompt"]["alt_yes_value"], "English")
+            self.assertEqual(d_vf["confirmation_prompt"]["no_value"], "Non")
+            # Refus "Non" -> message fluide LN
+            r_no_fr = c.post("/api/respond", json={"text": "Non", "session_id": d_vf["session_id"]})
+            self.assertEqual(r_no_fr.status_code, 200)
+            self.assertEqual(
+                r_no_fr.json()["display_answer_ln"],
+                "Malamu ! Tozali kokoba na mongongo na Lingala. Motuna nini ozali na yango?",
+            )
+
+            # Cas 2 (EN écrit direct) : ne commence PAS par "Yes,"
+            r_direct_en = c.post("/api/respond", json={"text": "who is donald trump"})
+            self.assertEqual(r_direct_en.status_code, 200)
+            d_de = r_direct_en.json()
+            self.assertFalse(d_de["display_answer_ln"].startswith("Yes,"))
+            self.assertTrue(d_de["display_answer_ln"].startswith("I notice you're writing to me in English."))
+            self.assertNotIn("Reply **Yes**", d_de["display_answer_ln"])
+            self.assertEqual(d_de["confirmation_prompt"]["yes_label"], "Continue in English (text)")
+            self.assertEqual(d_de["confirmation_prompt"]["no_label"], "Stay in Lingala voice")
+            self.assertEqual(d_de["confirmation_prompt"]["yes_value"], "Yes")
+            self.assertEqual(d_de["confirmation_prompt"]["no_value"], "No")
+            self.assertNotIn("alt_yes_label", d_de["confirmation_prompt"])
+
+            # Cas 1 (EN méta-question explicite) : commence bien par "Yes,"
+            r_meta_en = c.post("/api/respond", json={"text": "you speak english?"})
+            self.assertEqual(r_meta_en.status_code, 200)
+            d_me = r_meta_en.json()
+            self.assertTrue(d_me["display_answer_ln"].startswith("Yes,"))
+            self.assertIn("continue this chat in English text-only", d_me["display_answer_ln"])
+            r_meta_en_yes = c.post("/api/respond", json={"text": "Yes", "session_id": d_me["session_id"]})
+            self.assertEqual(r_meta_en_yes.status_code, 200)
+            self.assertEqual(
+                r_meta_en_yes.json()["display_answer_ln"],
+                "Got it, let's continue in English text-only (no audio). What is your question?",
+            )
+
+            # Cas 3 (EN vocal au micro) -> même formulation bilingue neutre (ne parie jamais FR vs EN)
+            r_voice_en = c.post("/api/respond", json={"text": "Hello, how are you?", "input_source": "voice"})
+            self.assertEqual(r_voice_en.status_code, 200)
+            d_ve = r_voice_en.json()
+            self.assertTrue(
+                d_ve["display_answer_ln"].startswith("Je perçois que vous parlez en français ou en anglais.")
+            )
+            self.assertIn("I noticed you spoke in English or French.", d_ve["display_answer_ln"])
+            self.assertEqual(d_ve["confirmation_prompt"]["target_lang"], "fr_en")
+
+    def test_text_only_fr_never_contaminates_session_pivot_lang_and_voice_3choice_flow(self) -> None:
+        import sqlite3
+
+        with self.client as c:
+            # 1) Vérifie que text_only_fr ne contamine JAMAIS chat_sessions.pivot_lang (reste "eng_Latn")
+            sid = "pivot_guard_1234"
+            r_ln1 = c.post(
+                "/api/respond",
+                json={"text": "Mbote ndeko", "session_id": sid, "consent_save_chat": True},
+            )
+            self.assertEqual(r_ln1.status_code, 200)
+            self.assertEqual(r_ln1.json()["pivot_lang"], "eng_Latn")
+
+            # Passe en text_only_fr au clavier (réponse immédiate à pending_question)
+            r_fr_ask = c.post(
+                "/api/respond",
+                json={
+                    "text": "Quelle est la capitale de la RDC ?",
+                    "session_id": sid,
+                    "consent_save_chat": True,
+                },
+            )
+            self.assertEqual(r_fr_ask.status_code, 200)
+            self.assertEqual(r_fr_ask.json()["session_mode"], "awaiting_lang_confirm")
+            self.assertEqual(r_fr_ask.json()["confirmation_prompt"]["target_lang"], "fr")
+
+            r_fr_go = c.post(
+                "/api/respond",
+                json={"text": "Oui", "session_id": sid, "consent_save_chat": True},
+            )
+            self.assertEqual(r_fr_go.status_code, 200)
+            d_fr = r_fr_go.json()
+            self.assertEqual(d_fr["session_mode"], "text_only_fr")
+            self.assertEqual(d_fr["response_lang"], "fr")
+            self.assertEqual(d_fr["input_text"], "Quelle est la capitale de la RDC ?")
+            # CRUCIAL : pivot_lang de la réponse API & session reste "eng_Latn" !
+            self.assertEqual(d_fr["pivot_lang"], "eng_Latn")
+
+            sess = c.get(f"/api/sessions/{sid}").json()
+            self.assertEqual(sess["pivot_lang"], "eng_Latn")
+
+            # Vérifie directement la colonne SQLite chat_sessions.pivot_lang
+            conn = sqlite3.connect(str(self.tmp_dir / "app.db"))
+            db_pivot = conn.execute(
+                "SELECT pivot_lang, session_mode FROM chat_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            conn.close()
+            self.assertEqual(db_pivot, ("eng_Latn", "text_only_fr"))
+
+            # Retour en Lingala : la traduction suivante utilise bien eng_Latn (jamais fra_Latn)
+            c.post("/api/respond", json={"text": "retour en lingala", "session_id": sid, "consent_save_chat": True})
+            r_ln2 = c.post(
+                "/api/respond",
+                json={"text": "capitale na rdc ezali nini.", "session_id": sid, "consent_save_chat": True},
+            )
+            self.assertEqual(r_ln2.status_code, 200)
+            self.assertEqual(r_ln2.json()["session_mode"], "lingala_voice")
+            self.assertEqual(r_ln2.json()["pivot_lang"], "eng_Latn")
+
+            # 2) Flux vocal non-Lingala 3 choix : cliquer "English" alors que l'ASR avait transcrit en FR ("qui est donald trump.")
+            v_en = c.post(
+                "/api/respond",
+                json={
+                    "text": "qui est donald trump.",
+                    "input_source": "voice",
+                    "asr_detected_language": "fr",
+                },
+            )
+            self.assertEqual(v_en.status_code, 200)
+            d_ven = v_en.json()
+            self.assertEqual(d_ven["session_mode"], "awaiting_lang_confirm")
+            cp = d_ven["confirmation_prompt"]
+            self.assertEqual(cp["target_lang"], "fr_en")
+            self.assertEqual(cp["yes_label"], "Continuer en français (écrit)")
+            self.assertEqual(cp["yes_value"], "Français")
+            self.assertEqual(cp["alt_yes_label"], "Continue in English (text)")
+            self.assertEqual(cp["alt_yes_value"], "English")
+            self.assertEqual(cp["no_label"], "Rester en vocal Lingala")
+            self.assertEqual(cp["no_value"], "Non")
+
+            # Clic sur "English" -> bascule text_only_en SANS réexécuter "qui est donald trump."
+            v_en_pick = c.post(
+                "/api/respond",
+                json={"text": "English", "session_id": d_ven["session_id"]},
+            )
+            self.assertEqual(v_en_pick.status_code, 200)
+            d_pick_en = v_en_pick.json()
+            self.assertEqual(d_pick_en["session_mode"], "text_only_en")
+            self.assertEqual(d_pick_en["response_lang"], "en")
+            self.assertEqual(d_pick_en["qa_route"], "lang_switch_confirmed")
+            self.assertEqual(d_pick_en["stages"], [])
+            self.assertEqual(d_pick_en["pivot_lang"], "eng_Latn")
+            self.assertIn("What is your question?", d_pick_en["display_answer_ln"])
+
+            # 3) Flux vocal non-Lingala 3 choix : cliquer "Français" -> bascule text_only_fr
+            v_fr = c.post(
+                "/api/respond",
+                json={"text": "who is donald trump", "input_source": "voice", "asr_detected_language": "en"},
+            )
+            self.assertEqual(v_fr.status_code, 200)
+            v_fr_pick = c.post(
+                "/api/respond",
+                json={"text": "Français", "session_id": v_fr.json()["session_id"]},
+            )
+            self.assertEqual(v_fr_pick.status_code, 200)
+            d_pick_fr = v_fr_pick.json()
+            self.assertEqual(d_pick_fr["session_mode"], "text_only_fr")
+            self.assertEqual(d_pick_fr["response_lang"], "fr")
+            self.assertEqual(d_pick_fr["qa_route"], "lang_switch_confirmed")
+            self.assertEqual(d_pick_fr["stages"], [])
+            self.assertEqual(d_pick_fr["pivot_lang"], "eng_Latn")
+            self.assertIn("Quelle est votre question ?", d_pick_fr["display_answer_ln"])
+
+            # 4) Flux vocal non-Lingala 3 choix : cliquer "Non" -> retour immédiat en lingala_voice
+            v_no = c.post(
+                "/api/respond",
+                json={"text": "Bonjour test", "input_source": "voice"},
+            )
+            v_no_pick = c.post(
+                "/api/respond",
+                json={"text": "Non", "session_id": v_no.json()["session_id"]},
+            )
+            self.assertEqual(v_no_pick.status_code, 200)
+            self.assertEqual(v_no_pick.json()["session_mode"], "lingala_voice")
+            self.assertEqual(v_no_pick.json()["response_lang"], "ln")
+            self.assertTrue(v_no_pick.json()["tts_enabled"])
+
+            # 5) Variantes textuelles ("oui, français", "yes, english") depuis awaiting_lang_confirm vocal
+            for voice_in, reply_txt, expected_mode in (
+                ("Bonjour", "oui, français", "text_only_fr"),
+                ("Bonjour", "french", "text_only_fr"),
+                ("Hello there", "yes, english", "text_only_en"),
+                ("Hello there", "anglais", "text_only_en"),
+            ):
+                vp = c.post("/api/respond", json={"text": voice_in, "input_source": "voice"}).json()
+                vr = c.post("/api/respond", json={"text": reply_txt, "session_id": vp["session_id"]}).json()
+                self.assertEqual(vr["session_mode"], expected_mode, msg=f"{voice_in} -> {reply_txt}")
+                self.assertEqual(vr["qa_route"], "lang_switch_confirmed", msg=f"{voice_in} -> {reply_txt}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 GEMINI.md
+AGENT_MEMORY.md
 docs/EVOLUTION.md
 
 # Environnement Python & caches

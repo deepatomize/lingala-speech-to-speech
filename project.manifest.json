@@ -4,11 +4,11 @@
     "fr": "Assistant Vocal Multi-tour en Lingala (prochaine langue : Fang)",
     "en": "Multi-Turn Lingala Voice Assistant (Next Language: Fang)"
   },
-  "version": "1.3.0",
+  "version": "1.4.0",
   "sprint": "Sprint 1",
   "status": "live",
   "modalities": ["voice", "text"],
-  "languages": ["ln (Lingala)", "fang (V2)"],
+  "languages": ["ln (Lingala — vocal & écrit)", "fr/en (écrit seul sur confirmation)", "fang (V2)"],
   "license": "Open-Source R&D PoC (Non-Commercial V1 → Apache 2.0 V2)",
   "repo_url": "https://github.com/deepatomize/lingala-speech-to-speech",
   "brand": {
@@ -22,8 +22,8 @@
     "accent_dark": "#FBBF24"
   },
   "summary": {
-    "fr": "Chaîne vocale multi-tour 100 % open-source et locale (ASR faster-whisper CT2 + NLLB-200 fine-tuné LoRA v1 + Agent Qwen local + TTS ONNX sans PyTorch), avec anonymisation PII, mode hors-ligne (0 Web) et garantie zéro clonage vocal.",
-    "en": "100% open-source local multi-turn voice pipeline (faster-whisper CT2 ASR + LoRA v1 fine-tuned NLLB-200 + local Qwen Agent + zero-PyTorch ONNX TTS), with PII anonymization, Offline mode (0 Web), and zero voice-cloning guarantee."
+    "fr": "Chaîne vocale multi-tour 100 % open-source et locale dédiée au Lingala (ASR faster-whisper CT2 + NLLB-200 fine-tuné LoRA v1 + Agent Qwen local + TTS ONNX sans PyTorch), avec mode texte seul FR/EN sur confirmation Oui/Non (0 ASR/NLLB/TTS), normalisation post-ASR, anonymisation PII, mode hors-ligne (0 Web) et profil Modal Serverless T4.",
+    "en": "100% open-source local multi-turn voice pipeline dedicated to Lingala (faster-whisper CT2 ASR + LoRA v1 fine-tuned NLLB-200 + local Qwen Agent + zero-PyTorch ONNX TTS), with opt-in FR/EN text-only mode (0 ASR/NLLB/TTS), post-ASR normalization, PII anonymization, Offline mode (0 Web), and Modal Serverless T4 deployment."
   },
   "metrics": {
     "asr_wer_fleurs_tts": "6.3–11.8% (N=63×2, 0% start truncation)",

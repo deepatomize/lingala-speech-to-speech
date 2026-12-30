@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class StorageSyncManager:
         backup_dir: str | Path,
         sync_interval_s: float = 20.0,
         immediate_sync: bool = False,
+        on_sync: Callable[[], None] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.backup_dir = Path(backup_dir)
@@ -50,12 +52,21 @@ class StorageSyncManager:
         self.tts_backup_dir = self.backup_dir / "outputs" / "api"
         self.sync_interval_s = max(0.5, float(sync_interval_s))
         self.immediate_sync = bool(immediate_sync)
+        self.on_sync = on_sync
 
         self._sync_lock = threading.Lock()
         self._dirty_event = threading.Event()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._has_synced_once = False
+
+    def _notify_sync(self) -> None:
+        if self.on_sync is None:
+            return
+        try:
+            self.on_sync()
+        except Exception:
+            logger.exception("Erreur lors du callback on_sync du stockage persistant.")
 
     def restore_if_present(self) -> bool:
         """Restaure `backups/app.db` vers le disque local avant ouverture d'AppStore si absent en local."""
@@ -109,6 +120,7 @@ class StorageSyncManager:
                     remote_tmp.unlink(missing_ok=True)
 
                 self._has_synced_once = True
+                self._notify_sync()
                 return True
             except Exception:
                 logger.exception("Erreur lors de la sauvegarde SQLite vers le stockage persistant.")
@@ -134,6 +146,7 @@ class StorageSyncManager:
                 self.audio_backup_dir.mkdir(parents=True, exist_ok=True)
                 dst = self.audio_backup_dir / safe_name
                 shutil.copyfile(src, dst)
+                self._notify_sync()
             except Exception:
                 logger.exception("Erreur lors de la copie de l'audio opt-in vers le stockage persistant.")
 
@@ -159,6 +172,7 @@ class StorageSyncManager:
                 wavs = sorted(self.tts_backup_dir.glob("ln_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
                 for old in wavs[keep:]:
                     old.unlink(missing_ok=True)
+                self._notify_sync()
             except Exception:
                 logger.exception("Erreur lors de la copie du WAV TTS vers le stockage persistant.")
 

@@ -8,7 +8,7 @@ import threading
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -74,6 +74,8 @@ class RespondRequest(BaseModel):
     audio_contribution_id: int | None = Field(default=None, ge=1)
     asr_latency_ms: float | None = Field(default=None, ge=0.0)
     asr_backend: str | None = Field(default=None, max_length=120)
+    session_mode_override: Literal["lingala_voice", "text_only_fr", "text_only_en"] | None = None
+    asr_detected_language: str | None = Field(default=None, max_length=16)
 
 
 class SynthesizeRequest(BaseModel):
@@ -223,6 +225,7 @@ def create_app(
     enable_docs: bool | None = None,
     expose_hardware_info: bool | None = None,
     persist_backup_dir: str | Path | None = None,
+    on_persist_sync: Callable[[], None] | None = None,
 ) -> FastAPI:
     cfg_path = Path(config_path) if config_path else resolve_default_config_path()
     rl_max = rate_limit_per_hour or int(os.environ.get("RATE_LIMIT_PER_HOUR", "60"))
@@ -273,6 +276,7 @@ def create_app(
             backup_dir=raw_backup_dir,
             sync_interval_s=sync_interval,
             immediate_sync=sync_immediate,
+            on_sync=on_persist_sync,
         )
         sync_mgr.restore_if_present()
 
@@ -319,8 +323,8 @@ def create_app(
 
     app = FastAPI(
         title="DeepAtomize — Lingala Open Voice API (Sprint 1)",
-        description="100% open-source Speech-to-Speech microservice (ASR CT2 + NLLB + Qwen + Simba-TTS ONNX). Brand: P2 Cobalt & Cyan · N2 D-Atome Neuronal.",
-        version="1.3.0",
+        description="100% open-source Speech-to-Speech microservice (ASR CT2 + NLLB + Qwen + Simba-TTS ONNX + FR/EN text-only mode). Brand: P2 Cobalt & Cyan · N2 D-Atome Neuronal.",
+        version="1.4.0",
         lifespan=lifespan,
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,
@@ -435,6 +439,8 @@ def create_app(
                     audio_contribution_id=body.audio_contribution_id,
                     asr_latency_ms=body.asr_latency_ms,
                     asr_backend=body.asr_backend,
+                    session_mode_override=body.session_mode_override,
+                    asr_detected_language=body.asr_detected_language,
                 )
         except HTTPException:
             raise
@@ -582,7 +588,7 @@ def create_app(
       <img src="/favicon.svg" width="46" height="46" alt="DeepAtomize" />
       <div>
         <div class="brand"><span class="deep">Deep</span><span class="atomize">Atomize</span><span class="sep"> · Lingala Voice API</span></div>
-        <div class="sub">Think. Atomize. Build. · v1.3.0 ({commit})</div>
+        <div class="sub">Think. Atomize. Build. · v1.4.0 ({commit})</div>
       </div>
     </div>
     <div class="badge"><span class="dot"></span>Microservice IA détaché · 100 % Open-Source &amp; Local</div>

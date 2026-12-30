@@ -8,8 +8,8 @@ import os
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 from .config import LLMConfig, resolve_device
 
@@ -62,9 +62,12 @@ class LLMResult:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     backend: str = "mock"
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LLMAdapter(Protocol):
+    supports_native_tools: bool = False
+
     def load(self) -> None: ...
     def unload(self) -> None: ...
     def generate(
@@ -92,6 +95,8 @@ def _build_chat_messages(
 
 
 class MockLLMAdapter:
+    supports_native_tools: bool = False
+
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
 
@@ -145,7 +150,9 @@ class MockLLMAdapter:
 
 
 class OllamaLLMAdapter:
-    """Adaptateur HTTP natif (stdlib) vers Ollama en 1 passe — remplace CodeAgent."""
+    """Adaptateur HTTP natif (stdlib) vers Ollama (chat 1 passe + tool calling natif)."""
+
+    supports_native_tools: bool = True
 
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
@@ -162,9 +169,9 @@ class OllamaLLMAdapter:
         return options
 
     def load(self) -> None:
-        """Précharge le modèle dans Ollama (1 token) pour éviter le cold start sur la 1re requête."""
+        """Précharge le modèle dans Ollama (1 token) avec le même num_ctx pour éviter un rechargement au 1er tour."""
         url = f"{self.cfg.api_base.rstrip('/')}/api/chat"
-        options = self._base_options(num_predict=1, num_ctx=min(self.cfg.num_ctx, 512))
+        options = self._base_options(num_predict=1, num_ctx=self.cfg.num_ctx)
         payload: dict = {
             "model": self.cfg.model,
             "messages": [{"role": "user", "content": "ok"}],
@@ -191,13 +198,14 @@ class OllamaLLMAdapter:
     def unload(self) -> None:
         return None
 
-    def _call_once(self, req: urllib.request.Request, timeout_s: float) -> LLMResult:
+    def _call_once(self, req: urllib.request.Request, timeout_s: float, *, stream: bool) -> LLMResult:
         t0 = time.perf_counter()
         ttft_ms: float | None = None
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
+        tool_calls: list[dict[str, Any]] = []
 
-        if self.cfg.stream:
+        if stream:
             chunks: list[str] = []
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 for raw_line in resp:
@@ -206,11 +214,14 @@ class OllamaLLMAdapter:
                     event = json.loads(raw_line.decode("utf-8"))
                     if event.get("error"):
                         raise RuntimeError(f"Ollama error: {event['error']}")
-                    piece = (event.get("message") or {}).get("content") or ""
+                    msg = event.get("message") or {}
+                    piece = msg.get("content") or ""
                     if piece:
                         if ttft_ms is None:
                             ttft_ms = (time.perf_counter() - t0) * 1000.0
                         chunks.append(piece)
+                    if msg.get("tool_calls"):
+                        tool_calls.extend(msg["tool_calls"])
                     if event.get("done"):
                         prompt_tokens = event.get("prompt_eval_count")
                         completion_tokens = event.get("eval_count")
@@ -221,7 +232,9 @@ class OllamaLLMAdapter:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("error"):
                 raise RuntimeError(f"Ollama error: {data['error']}")
-            text = ((data.get("message") or {}).get("content") or "").strip()
+            msg = data.get("message") or {}
+            text = (msg.get("content") or "").strip()
+            tool_calls = list(msg.get("tool_calls") or [])
             prompt_tokens = data.get("prompt_eval_count")
             completion_tokens = data.get("eval_count")
 
@@ -233,28 +246,32 @@ class OllamaLLMAdapter:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             backend=f"ollama:{self.cfg.model}",
+            tool_calls=tool_calls,
         )
 
-    def generate(
+    def _post_chat(
         self,
-        user_prompt: str,
-        system_prompt: str | None = None,
-        history: list[dict[str, str]] | None = None,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
-        sys_prompt = system_prompt or self.cfg.system_prompt
         url = f"{self.cfg.api_base.rstrip('/')}/api/chat"
+        # Ollama retourne message.tool_calls de façon atomique et universelle avec stream=False.
+        use_stream = False if tools else self.cfg.stream
         options = self._base_options(
             num_predict=self.cfg.max_new_tokens,
             num_ctx=self.cfg.num_ctx,
             temperature=self.cfg.temperature,
         )
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.cfg.model,
-            "messages": _build_chat_messages(sys_prompt, user_prompt, history=history),
-            "stream": self.cfg.stream,
+            "messages": messages,
+            "stream": use_stream,
             "keep_alive": self.cfg.keep_alive,
             "options": options,
         }
+        if tools:
+            payload["tools"] = tools
         if self.cfg.think is not None:
             payload["think"] = bool(self.cfg.think)
         body = json.dumps(payload).encode("utf-8")
@@ -270,7 +287,7 @@ class OllamaLLMAdapter:
                 method="POST",
             )
             try:
-                return self._call_once(req, timeout_s=timeout_s)
+                return self._call_once(req, timeout_s=timeout_s, stream=use_stream)
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 try:
@@ -326,9 +343,29 @@ class OllamaLLMAdapter:
         assert last_exc is not None
         raise last_exc
 
+    def chat_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResult:
+        """Appel natif Ollama `/api/chat` avec schémas d'outils JSON optionnels."""
+        return self._post_chat(messages, tools=tools)
+
+    def generate(
+        self,
+        user_prompt: str,
+        system_prompt: str | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> LLMResult:
+        sys_prompt = system_prompt or self.cfg.system_prompt
+        messages = _build_chat_messages(sys_prompt, user_prompt, history=history)
+        return self._post_chat(messages, tools=None)
+
 
 class OpenAICompatLLMAdapter:
     """Adaptateur HTTP natif compatible llama.cpp server / vLLM / LM Studio / OpenAI."""
+
+    supports_native_tools: bool = False
 
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg
@@ -415,6 +452,8 @@ class OpenAICompatLLMAdapter:
 
 class TransformersLLMAdapter:
     """Adaptateur local 1 passe (remplace smolagents.CodeAgent pour le mode vocal rapide)."""
+
+    supports_native_tools: bool = False
 
     def __init__(self, cfg: LLMConfig) -> None:
         self.cfg = cfg

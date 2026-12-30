@@ -281,6 +281,77 @@ def restore_proper_noun_casing(text: str) -> str:
     return _RE_PROPER_NOUNS.sub(_repl, text)
 
 
+_RE_ASR_HEALTH_CTX = re.compile(
+    r"\b(?:mwana|bana|nzoto|mpasi|lopitalo|hopital|hôpital|monganga|minganga|nkisi|maladi|bokono|"
+    r"makasi|mingi|sante|santé|toux|kosu|tete|tête|motu|douleur|symptome|symptôme|température|temperature)\b",
+    flags=re.IGNORECASE,
+)
+_RE_ASR_FIE_AFTER_VERB = re.compile(
+    r"\b((?:azali|ezali|nazali|ozali|bazali|tozali|aza|eza|na|ya)\s+)fie\b",
+    flags=re.IGNORECASE,
+)
+_RE_ASR_FIE_STANDALONE = re.compile(r"\bfie\b", flags=re.IGNORECASE)
+_RE_ASR_FIEVRE_NO_ACCENT = re.compile(r"\bfievre\b", flags=re.IGNORECASE)
+_RE_ASR_MBUTE = re.compile(r"\bmbute\b", flags=re.IGNORECASE)
+_RE_ASR_BOTE_START = re.compile(r"^(\s*)bote\b", flags=re.IGNORECASE)
+_RE_ASR_SPORT_CTX = re.compile(
+    r"\b(?:match|masano|equipe|équipe|score|but|arsenal|chelsea|barca|barça|real|psg|"
+    r"football|foot|ndembo|coupe|ligue|champion|finale|stade|ballon|club|goal)\b",
+    flags=re.IGNORECASE,
+)
+_RE_ASR_ALANGI = re.compile(r"\balangi\b", flags=re.IGNORECASE)
+_RE_ASR_MATCH_CTX = re.compile(
+    r"\b(?:matchs?|masano|scores?|buts?|r[eé]sultats?|[eé]quipes?)\b",
+    flags=re.IGNORECASE,
+)
+_RE_ASR_BATI_NA = re.compile(r"\bbati\s+na\b", flags=re.IGNORECASE)
+_RE_ASR_CAPITAL_PREP = re.compile(
+    r"\b(?:capitale|capital|kapital)\s+(?:ya|na)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _match_case(original: str, replacement: str) -> str:
+    if original.isupper() and len(original) > 1:
+        return replacement.upper()
+    if original and original[0].isupper():
+        return replacement[0].upper() + replacement[1:]
+    return replacement
+
+
+def normalize_lingala_asr_text(text: str) -> str:
+    """Corrige quelques déformations post-ASR critiques (santé, salutations, sport, géographie) sans altérer le Lingala valide."""
+    out = (text or "").strip()
+    if not out:
+        return ""
+
+    # 1. Santé : "fievre" -> "fièvre" ; "fie" en contexte santé ou après "na / azali na / ezali na" -> "fièvre"
+    out = _RE_ASR_FIEVRE_NO_ACCENT.sub(lambda m: _match_case(m.group(0), "fièvre"), out)
+    out = _RE_ASR_FIE_AFTER_VERB.sub(lambda m: f"{m.group(1)}fièvre", out)
+    if _RE_ASR_HEALTH_CTX.search(out):
+        out = _RE_ASR_FIE_STANDALONE.sub(lambda m: _match_case(m.group(0), "fièvre"), out)
+
+    # 2. Salutations : "mbute" -> "mbote" ; "bote" en tête de phrase courte -> "mbote"
+    out = _RE_ASR_MBUTE.sub(lambda m: _match_case(m.group(0), "mbote"), out)
+    if len(out.split()) <= 6:
+        out = _RE_ASR_BOTE_START.sub(
+            lambda m: f"{m.group(1)}{_match_case(m.group(0).strip(), 'mbote')}",
+            out,
+        )
+
+    # 3. Sport / homophonie : "alangi" -> "alongi" (a gagné) ; "bati na" -> "kati na" (entre) en contexte match
+    if _RE_ASR_SPORT_CTX.search(out):
+        out = _RE_ASR_ALANGI.sub(lambda m: _match_case(m.group(0), "alongi"), out)
+    if _RE_ASR_MATCH_CTX.search(out):
+        out = _RE_ASR_BATI_NA.sub(lambda m: _match_case(m.group(0), "kati na"), out)
+
+    # 4. Géographie / code-switching : "capitale/capital/kapital na|ya" -> "mboka-mokonzi ya"
+    # Évite toute ambiguïté financière ("capital" -> monnaie/PIB) dans NLLB-200.
+    out = _RE_ASR_CAPITAL_PREP.sub(lambda m: _match_case(m.group(0), "mboka-mokonzi ya"), out)
+
+    return out
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Convertit un texte Markdown/structuré en prose fluide pour traduction et TTS."""
     out = text.strip()
@@ -633,6 +704,10 @@ _RE_GROUPED_NUM = re.compile(r"\b\d{1,3}(?:[,\u00a0 ]\d{3})+\b")
 _RE_DECIMAL_NUM = re.compile(r"\b(\d+)[.,](\d+)\b")
 _RE_INT_NUM = re.compile(r"\b\d+\b")
 _RE_BETWEEN_NUM_MINUS = re.compile(r"(?<=\d)\s*[-−]\s*(?=\d)")
+_RE_24_7_COMBO = re.compile(r"\b24\s*h?\s*/\s*24\s*(?:,|et|mpe|na|and)?\s*7\s*j?\s*/\s*7\b", flags=re.IGNORECASE)
+_RE_24_7 = re.compile(r"\b24\s*h?\s*/\s*7\s*j?\b", flags=re.IGNORECASE)
+_RE_24_24 = re.compile(r"\b24\s*h?\s*/\s*24\b", flags=re.IGNORECASE)
+_RE_7_7 = re.compile(r"\b7\s*j?\s*/\s*7\b", flags=re.IGNORECASE)
 
 
 def verbalize_lingala_for_tts(text: str) -> str:
@@ -640,6 +715,12 @@ def verbalize_lingala_for_tts(text: str) -> str:
     out = (text or "").strip()
     if not out:
         return ""
+
+    # 0. Expressions de disponibilité 24/7, 24h/24, 7j/7 AVANT la règle générique de division '/'
+    out = _RE_24_7_COMBO.sub("ntango nyonso", out)
+    out = _RE_24_7.sub("ntango nyonso", out)
+    out = _RE_24_24.sub("ntango nyonso", out)
+    out = _RE_7_7.sub("mikolo nyonso", out)
 
     # 1. Supprime les séparateurs de milliers (100,000,000 ou 100 000 000 -> 100000000)
     out = _RE_GROUPED_NUM.sub(lambda m: re.sub(r"[,\u00a0 ]", "", m.group(0)), out)

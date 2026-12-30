@@ -1,0 +1,79 @@
+name: modal_t4_en
+mode: pivot
+warmup: true
+save_audio: true
+low_vram_sequential: false
+translate_display: true
+
+# Profil Modal Serverless GPU NVIDIA T4 (16 Go VRAM, scale-to-zero, facturation à la seconde GPU).
+# 100 % open-source auto-hébergé (0 API LLM propriétaire) avec Modal Volume monté sur /mnt/storage :
+#   - ASR faster-whisper CT2 int8_float16 (CUDA) : ~1.5 Go VRAM
+#   - NLLB-200 LoRA v1 CT2 int8_float16 (CUDA)  : ~0.9 Go VRAM
+#   - Ollama qwen2.5:3b-instruct Q4 (CUDA)      : ~2.6 Go VRAM
+#   - Simba-TTS-lin ONNX Runtime (CPU, 0 PyTorch): 0 Go VRAM
+
+asr:
+  backend: faster_whisper
+  model_path: /mnt/storage/models/sunflowers-ct2-int8
+  language: ln
+  device: cuda
+  device_index: 0
+  compute_type: int8_float16
+  beam_size: 1
+  vad_filter: true
+  vad_speech_pad_ms: 400
+  vad_min_silence_duration_ms: 500
+  vad_threshold: 0.35
+  condition_on_previous_text: false
+  without_timestamps: true
+
+translator:
+  backend: nllb_ct2
+  model_path: /mnt/storage/models/nllb-ft-v1-ct2-int8
+  src_lang: lin_Latn
+  tgt_lang: eng_Latn
+  device: cuda
+  device_index: 0
+  compute_type: int8_float16
+  beam_size: 3
+  max_decoding_length: 160
+  fix_mistral_regex: false
+
+llm:
+  backend: ollama
+  model: qwen2.5:3b-instruct
+  api_base: http://127.0.0.1:11434
+  max_new_tokens: 220
+  temperature: 0.2
+  num_ctx: 3072
+  stream: true
+  keep_alive: 15m
+  timeout_seconds: 150.0
+  think: false
+
+agent:
+  mode: auto
+  max_react_steps: 3
+  enable_web_search: true
+  enable_calculator: true
+  web_max_results: 3
+  default_timezone: Africa/Kinshasa
+  reformat_mode: auto
+  auto_skip_reformat_chars: 220
+  speech_max_sentences: 3
+  max_history_turns: 6
+
+tts:
+  backend: onnx_vits
+  model_path: /mnt/storage/models/simba-tts-lin-onnx
+  device: cpu
+  cpu_threads: 4
+  sample_rate: 16000
+  max_chars: 380
+  chunk_max_chars: 160
+  chunk_pause_ms: 180
+  output_dir: /tmp/deepatomize/outputs/api
+
+text_clean:
+  max_sentences: 3
+  max_chars: 380

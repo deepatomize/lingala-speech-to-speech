@@ -143,7 +143,9 @@ class AppStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     pivot_lang TEXT NOT NULL DEFAULT 'eng_Latn',
-                    intranet_only INTEGER NOT NULL DEFAULT 0
+                    intranet_only INTEGER NOT NULL DEFAULT 0,
+                    session_mode TEXT DEFAULT 'lingala_voice',
+                    pending_lang TEXT DEFAULT ''
                 )
                 """
             )
@@ -213,6 +215,14 @@ class AppStore:
                 """
             )
             # Migrations rétro-compatibles sur bases app.db existantes
+            self._ensure_columns(
+                conn,
+                "chat_sessions",
+                [
+                    ("session_mode", "TEXT DEFAULT 'lingala_voice'"),
+                    ("pending_lang", "TEXT DEFAULT ''"),
+                ],
+            )
             self._ensure_columns(
                 conn,
                 "feedback",
@@ -336,6 +346,9 @@ class AppStore:
         ts = str(record.get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         pivot_lang = str(record.get("pivot_lang") or "eng_Latn")[:16]
         intranet_flag = 1 if record.get("intranet_only") else 0
+        session_mode = str(record.get("session_mode") or "lingala_voice")[:32]
+        pending_lang = str(record.get("pending_lang") or "")[:8]
+        turn_mode = str(record.get("mode") or "pivot")[:16]
         contrib_id = record.get("audio_contribution_id")
         contrib_id_val = int(contrib_id) if isinstance(contrib_id, int) and contrib_id >= 1 else None
         input_audio_filename = str(record.get("input_audio_filename") or "")[:128]
@@ -344,14 +357,22 @@ class AppStore:
         with self._lock, contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
-                INSERT INTO chat_sessions (session_id, created_at, updated_at, pivot_lang, intranet_only)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chat_sessions (
+                    session_id, created_at, updated_at, pivot_lang, intranet_only, session_mode, pending_lang
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
-                    pivot_lang = excluded.pivot_lang,
-                    intranet_only = excluded.intranet_only
+                    pivot_lang = CASE
+                        WHEN ? = 'direct_text' OR excluded.session_mode IN ('text_only_fr', 'text_only_en')
+                        THEN chat_sessions.pivot_lang
+                        ELSE excluded.pivot_lang
+                    END,
+                    intranet_only = excluded.intranet_only,
+                    session_mode = excluded.session_mode,
+                    pending_lang = excluded.pending_lang
                 """,
-                (session_id, ts, ts, pivot_lang, intranet_flag),
+                (session_id, ts, ts, pivot_lang, intranet_flag, session_mode, pending_lang, turn_mode),
             )
             turn_index = int(record.get("turn_index") or 0)
             if turn_index <= 0:
@@ -432,10 +453,23 @@ class AppStore:
             )
             return turn_index
 
+    def update_session_state(self, session_id: str, session_mode: str, pending_lang: str = "") -> bool:
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock, contextlib.closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                UPDATE chat_sessions
+                SET updated_at = ?, session_mode = ?, pending_lang = ?
+                WHERE session_id = ?
+                """,
+                (ts, str(session_mode or "lingala_voice")[:32], str(pending_lang or "")[:8], session_id),
+            )
+            return cur.rowcount > 0
+
     def get_session(self, session_id: str, limit: int = 50) -> dict[str, Any] | None:
         with self._lock, contextlib.closing(self._connect()) as conn:
             sess = conn.execute(
-                "SELECT session_id, created_at, updated_at, pivot_lang, intranet_only FROM chat_sessions WHERE session_id = ?",
+                "SELECT session_id, created_at, updated_at, pivot_lang, intranet_only, session_mode, pending_lang FROM chat_sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if sess is None:
@@ -512,12 +546,18 @@ class AppStore:
                     "total_latency_ms": float(r["total_latency_ms"] or 0.0),
                 }
             )
+        session_mode = str(sess["session_mode"] or "lingala_voice")
+        pending_lang = str(sess["pending_lang"] or "")
         return {
             "session_id": sess["session_id"],
             "created_at": sess["created_at"],
             "updated_at": sess["updated_at"],
             "pivot_lang": sess["pivot_lang"],
             "intranet_only": bool(sess["intranet_only"]),
+            "session_mode": session_mode,
+            "pending_lang": pending_lang,
+            "tts_enabled": session_mode == "lingala_voice",
+            "voice_input_enabled": session_mode not in ("text_only_fr", "text_only_en"),
             "persisted": True,
             "turns": turns,
         }

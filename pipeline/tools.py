@@ -241,8 +241,8 @@ def web_search(query: str, max_results: int = 3, timeout_s: float = 8.0, mock: b
                 if hits:
                     lines = []
                     for idx, h in enumerate(hits, start=1):
-                        title = (h.get("title") or "").strip()
-                        body = (h.get("body") or "").strip()
+                        title = _RE_HTML_TAGS.sub("", html.unescape(str(h.get("title") or ""))).strip()
+                        body = _RE_HTML_TAGS.sub("", html.unescape(str(h.get("body") or ""))).strip()[:550]
                         lines.append(f"{idx}. {title}: {body}")
                     return ToolResult(name="web_search", query=q, output="\n".join(lines), ok=True)
             except Exception:
@@ -293,16 +293,34 @@ _RE_INLINE_FUNC = re.compile(
 )
 _RE_LIVE_INFO = re.compile(
     r"\b(latest|news|current|currently|recent|recently|price|weather|score|standings|update|right\s+now|"
-    r"actuellement|actualité|actualités|prix|météo|récent|récente|sango|ntalo|2025|2026|2027)\b",
+    r"next\s+match|next\s+game|fixtures?|schedule|play\s+tomorrow|playing\s+tomorrow|play\s+next|playing\s+next|"
+    r"prochain\s+match|calendrier|actuellement|actualité|actualités|prix|météo|récent|récente|sango|ntalo|2025|2026|2027)\b",
     flags=re.IGNORECASE,
 )
 _RE_TEMPORAL_WORD = re.compile(
-    r"\b(today|yesterday|tomorrow|aujourd'hui|demain|hier|lelo|lobi)\b",
+    r"\b(today|tonight|yesterday|tomorrow|this\s+week|next\s+week|"
+    r"aujourd'hui|demain|ce\s+soir|hier|cette\s+semaine|semaine\s+prochaine|lelo|lobi)\b",
     flags=re.IGNORECASE,
 )
 _RE_LIVE_CONTEXT = re.compile(
-    r"\b(news|weather|forecast|temperature|price|rate|score|match|game|election|market|stock|"
-    r"happening|event|headline|breaking|météo|prix|taux|match|élection|actualité|sango|ntalo)\b",
+    r"\b(news|weather|forecast|temperature|price|rate|score|match|matches|game|games|"
+    r"play|plays|playing|played|fixture|fixtures|schedule|versus|vs|against|opponent|win|won|beat|result|results|"
+    r"election|market|stock|happening|event|headline|breaking|"
+    r"météo|prix|taux|élection|actualité|joue|jouent|jouer|rencontre|calendrier|adversaire|gagné|gagner|résultat|résultats|"
+    r"sango|ntalo|masano)\b",
+    flags=re.IGNORECASE,
+)
+_RE_SELF_OR_GENERIC_WHO = re.compile(
+    r"^\s*(?:(?:bonjour|bonsoir|salut|hello|hi|hey|mbote)[\s,!.:;]+)?"
+    r"(?:"
+    r"who\s+are\s+you|who\s+is\s+(?:it|this|that|there)|who['’]s\s+(?:it|this|that|there)|"
+    r"what\s+are\s+you|what['’]s\s+your\s+name|what\s+is\s+your\s+name|"
+    r"who\s+(?:made|created|built)\s+you|"
+    r"qui\s+es[\s-]tu|qui\s+[eê]tes[\s-]vous|qui\s+est[\s-]ce|c['’]est\s+qui|"
+    r"tu\s+es\s+qui|vous\s+[eê]tes\s+qui|qu['’]es[\s-]tu|quel\s+est\s+ton\s+nom|"
+    r"comment\s+t['’]appelles[\s-]tu|"
+    r"(?:yo\s+)?oza(?:li)?\s+nani|nani\s+aza(?:li)?\s+(?:yo|awa|wana)|kombo\s+na\s+yo\s+(?:ezali\s+|eza\s+)?nani"
+    r")\b",
     flags=re.IGNORECASE,
 )
 _RE_ENTITY_LOOKUP = re.compile(
@@ -327,7 +345,8 @@ _RE_CALC_HINT = re.compile(
     flags=re.IGNORECASE,
 )
 _RE_TIME_HINT = re.compile(
-    r"\b(what time|current time|date today|what day|quelle heure|quel jour|date d'aujourd'hui|ngonga nini)\b",
+    r"\b(what\s+time|current\s+time|date\s+today|what\s+date|what\s+day|"
+    r"quelle\s+heure|quelle\s+date|quel\s+jour|date\s+d'aujourd'hui|ngonga\s+nini)\b",
     flags=re.IGNORECASE,
 )
 
@@ -349,7 +368,12 @@ def extract_math_expression(text: str) -> str | None:
     return expr or None
 
 
-def route_question(text: str) -> dict[str, Any]:
+def route_question(
+    text: str,
+    *,
+    enable_web_search: bool = True,
+    intranet_only: bool = False,
+) -> dict[str, Any]:
     """Routeur rapide (0 ms) : fast_qa pour le quotidien intemporel, react_web pour entités/actualité/faits changeants."""
     t = (text or "").strip()
     math_expr = extract_math_expression(t)
@@ -357,12 +381,14 @@ def route_question(text: str) -> dict[str, Any]:
     is_live = bool(_RE_LIVE_INFO.search(t)) or (
         bool(_RE_TEMPORAL_WORD.search(t)) and bool(_RE_LIVE_CONTEXT.search(t))
     )
-    is_entity = bool(_RE_ENTITY_LOOKUP.search(t))
+    is_self_or_generic = bool(_RE_SELF_OR_GENERIC_WHO.search(t))
+    is_entity = False if is_self_or_generic else bool(_RE_ENTITY_LOOKUP.search(t))
     is_changeable = bool(_RE_CHANGEABLE_FACT.search(t))
     needs_web = is_live or is_entity or is_changeable
     needs_time = bool(_RE_TIME_HINT.search(t))
+    web_allowed = bool(enable_web_search) and not bool(intranet_only)
 
-    if needs_web:
+    if needs_web and web_allowed:
         route = "react_web"
     elif needs_calc and math_expr:
         route = "fast_calc"
@@ -382,3 +408,121 @@ def route_question(text: str) -> dict[str, Any]:
         "needs_time": needs_time,
         "math_expr": math_expr,
     }
+
+
+_EN_MONTHS = (
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+
+def _format_calendar_date(d: datetime.date) -> str:
+    return f"{_EN_MONTHS[d.month]} {d.day} {d.year}"
+
+
+_NATIVE_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "web_search": {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Search the web for real-time or changeable facts: sports matches/fixtures/scores, "
+                "weather, recent news, awards/prizes, prices, current officeholders, public figures, "
+                "or specific organizations/events."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Concise, self-contained search query without quotes. "
+                            "Always use explicit calendar dates instead of relative words like 'today' or 'tomorrow'."
+                        ),
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    "calculator": {
+        "type": "function",
+        "function": {
+            "name": "calculator",
+            "description": (
+                "Evaluate any arithmetic or math expression accurately (e.g. '125 * 4 + 50', 'sqrt(144)'). "
+                "Always use this instead of calculating mentally."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "description": "Pure math expression using numbers and operators (+, -, *, /, **, sqrt).",
+                    }
+                },
+                "required": ["expression"],
+            },
+        },
+    },
+    "current_datetime": {
+        "type": "function",
+        "function": {
+            "name": "current_datetime",
+            "description": "Return the current date and time for a given timezone (default UTC).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timezone": {
+                        "type": "string",
+                        "description": "IANA timezone such as 'UTC' or 'Africa/Kinshasa'.",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+}
+
+
+def build_tool_schemas(allowed_tools: list[str]) -> list[dict[str, Any]]:
+    """Retourne les schémas JSON standard (Ollama/OpenAI) filtrés strictement sur allowed_tools."""
+    today = datetime.date.today()
+    yesterday = today - datetime.timedelta(days=1)
+    tomorrow = today + datetime.timedelta(days=1)
+    yesterday_str = _format_calendar_date(yesterday)
+    today_str = _format_calendar_date(today)
+    tomorrow_str = _format_calendar_date(tomorrow)
+    schemas: list[dict[str, Any]] = []
+    for name in allowed_tools:
+        if name not in _NATIVE_TOOL_SCHEMAS:
+            continue
+        if name == "web_search":
+            base_fn = _NATIVE_TOOL_SCHEMAS["web_search"]["function"]
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": base_fn["name"],
+                        "description": base_fn["description"],
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": (
+                                        "Concise keyword search query without quotes. "
+                                        "Do NOT include the words 'today', 'tomorrow', or 'yesterday' — "
+                                        f"replace 'yesterday' with '{yesterday_str}', 'today' with '{today_str}', "
+                                        f"and 'tomorrow' with '{tomorrow_str}' (e.g. 'Premier League results {yesterday_str}')."
+                                    ),
+                                }
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                }
+            )
+        else:
+            schemas.append(_NATIVE_TOOL_SCHEMAS[name])
+    return schemas

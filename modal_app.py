@@ -2,8 +2,10 @@
 DeepAtomize — Déploiement Modal Serverless GPU NVIDIA T4 (Sprint 1 · v1.4.0)
 =============================================================================
 
-Architecture 100 % open-source auto-hébergée (0 API LLM propriétaire) avec
-scale-to-zero ($0 au repos) et facturation à la seconde GPU :
+Architecture 100 % open-source auto-hébergée (0 API LLM propriétaire) en
+configuration coût minimal strict (T4 · 2 CPU · 6 Go RAM · scaledown 60s)
+avec scale-to-zero ($0 au repos), facturation à la seconde GPU et cache PTX
+CUDA persistant sur Volume (`/mnt/storage/.cuda_cache`) :
   - ASR  : Sunbird/SunflowerASR CT2 int8_float16 (CUDA T4)
   - TTT  : NLLB-200-600M fine-tuné LoRA v1 CT2 int8_float16 (CUDA T4)
   - LLM  : Ollama local qwen2.5:3b-instruct Q4 (CUDA T4)
@@ -35,7 +37,9 @@ logger = logging.getLogger("deepatomize.modal")
 APP_NAME = "deepatomize-lingala-voice"
 VOLUME_NAME = "deepatomize-storage"
 STORAGE_MOUNT = "/mnt/storage"
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b-instruct")
+OLLAMA_MODELS_DIR = "/opt/ollama-models"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:3b-instruct"
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
 
 app = modal.App(APP_NAME)
 storage_volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -44,6 +48,24 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "ca-certificates", "curl", "zstd", "libgomp1")
     .run_commands("curl -fsSL https://ollama.com/install.sh | sh")
+    .run_commands(
+        "set -eu; "
+        f"mkdir -p {OLLAMA_MODELS_DIR}; "
+        f"OLLAMA_MODELS={OLLAMA_MODELS_DIR} OLLAMA_HOST=127.0.0.1:11434 "
+        "ollama serve >/tmp/ollama-build.log 2>&1 & "
+        "PID=$!; "
+        "trap 'kill \"$PID\" 2>/dev/null || true; wait \"$PID\" 2>/dev/null || true; rm -f /tmp/ollama-build.log' EXIT; "
+        "ready=0; i=0; "
+        "while [ \"$i\" -lt 60 ]; do "
+        "  if curl -sf http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then ready=1; break; fi; "
+        "  sleep 0.5; i=$((i + 1)); "
+        "done; "
+        "if [ \"$ready\" -ne 1 ]; then cat /tmp/ollama-build.log >&2 || true; exit 1; fi; "
+        f"OLLAMA_MODELS={OLLAMA_MODELS_DIR} OLLAMA_HOST=127.0.0.1:11434 ollama pull {DEFAULT_OLLAMA_MODEL}; "
+        "kill \"$PID\" 2>/dev/null || true; "
+        "wait \"$PID\" 2>/dev/null || true; "
+        "rm -f /tmp/ollama-build.log"
+    )
     .pip_install(
         "fastapi>=0.115",
         "uvicorn[standard]>=0.32",
@@ -68,7 +90,9 @@ image = (
             "PERSIST_BACKUP_DIR": STORAGE_MOUNT,
             "PERSIST_SYNC_IMMEDIATE": "true",
             "PERSIST_SYNC_INTERVAL_S": "15",
-            "OLLAMA_MODELS": f"{STORAGE_MOUNT}/ollama",
+            "CUDA_CACHE_PATH": f"{STORAGE_MOUNT}/.cuda_cache",
+            "CUDA_CACHE_MAXSIZE": "2147483648",
+            "OLLAMA_MODELS": OLLAMA_MODELS_DIR,
             "OLLAMA_HOST": "127.0.0.1:11434",
             "OLLAMA_USE_MMAP": "false",
             "OLLAMA_KEEP_ALIVE": "15m",
@@ -122,9 +146,15 @@ def _configure_cuda_shared_libs() -> None:
                     pass
 
 
-def _wait_for_ollama(api_base: str = "http://127.0.0.1:11434", timeout_s: float = 30.0) -> bool:
+def _wait_for_ollama(
+    api_base: str = "http://127.0.0.1:11434",
+    timeout_s: float = 30.0,
+    proc: subprocess.Popen | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with urllib.request.urlopen(f"{api_base}/api/tags", timeout=2.0) as resp:
                 if resp.status == 200:
@@ -134,18 +164,27 @@ def _wait_for_ollama(api_base: str = "http://127.0.0.1:11434", timeout_s: float 
     return False
 
 
+def _read_ollama_log_tail(max_chars: int = 1500) -> str:
+    try:
+        return Path("/tmp/ollama.log").read_text(encoding="utf-8", errors="replace")[-max_chars:].strip()
+    except OSError:
+        return ""
+
+
 @app.cls(
     image=image,
     gpu="T4",
+    cpu=2.0,
+    memory=6144,
     volumes={STORAGE_MOUNT: storage_volume},
-    scaledown_window=120,
+    scaledown_window=60,
     max_containers=1,
     min_containers=0,
     timeout=300,
 )
 @modal.concurrent(max_inputs=8)
 class LingalaVoiceServer:
-    """Serveur ASGI FastAPI + Ollama local sur GPU NVIDIA T4 serverless (scale-to-zero)."""
+    """Serveur ASGI FastAPI + Ollama local sur GPU NVIDIA T4 serverless (T4 · 2 CPU · 6 Go RAM · scaledown 60s)."""
 
     def _commit_volume(self) -> None:
         try:
@@ -164,24 +203,30 @@ class LingalaVoiceServer:
         if "/app" not in sys.path:
             sys.path.insert(0, "/app")
 
-        _configure_cuda_shared_libs()
-
-        # Prépare les répertoires persistants sur le volume Modal et le stockage local rapide (/tmp)
-        for sub in ("models", "ollama", "backups", "contributions/audio", "outputs/api"):
+        # Prépare les répertoires persistants sur le volume Modal et le stockage local rapide (/tmp, /opt)
+        for sub in ("models", "backups", "contributions/audio", "outputs/api", ".cuda_cache"):
             Path(STORAGE_MOUNT, sub).mkdir(parents=True, exist_ok=True)
+        Path(OLLAMA_MODELS_DIR).mkdir(parents=True, exist_ok=True)
         local_root = Path("/tmp/deepatomize")
         (local_root / "outputs" / "api").mkdir(parents=True, exist_ok=True)
         (local_root / "contributions" / "audio").mkdir(parents=True, exist_ok=True)
 
-        # Démarre Ollama localement avec cache sur le Volume persistant (/mnt/storage/ollama)
+        # Construit l'environnement Ollama AVANT _configure_cuda_shared_libs() afin qu'Ollama
+        # utilise son propre runtime CUDA sans conflit avec nvidia-cublas/cudnn du venv Python.
+        # Lecture séquentielle (OLLAMA_USE_MMAP=false) sans stall overlayfs (T4 · 2 CPU · 6 Go RAM).
         ollama_env = {
             **os.environ,
-            "OLLAMA_MODELS": f"{STORAGE_MOUNT}/ollama",
+            "CUDA_CACHE_PATH": f"{STORAGE_MOUNT}/.cuda_cache",
+            "CUDA_CACHE_MAXSIZE": "2147483648",
+            "OLLAMA_MODELS": OLLAMA_MODELS_DIR,
             "OLLAMA_HOST": "127.0.0.1:11434",
             "OLLAMA_USE_MMAP": "false",
             "OLLAMA_KEEP_ALIVE": "15m",
             "OLLAMA_LOAD_TIMEOUT": "5m",
         }
+
+        _configure_cuda_shared_libs()
+
         self._ollama_log = open("/tmp/ollama.log", "ab")
         self._ollama_proc = subprocess.Popen(
             ["ollama", "serve"],
@@ -190,9 +235,9 @@ class LingalaVoiceServer:
             env=ollama_env,
         )
 
-        if _wait_for_ollama():
+        if _wait_for_ollama(proc=self._ollama_proc):
             target_model = os.environ.get("OLLAMA_MODEL", OLLAMA_MODEL).strip()
-            if target_model:
+            if target_model and target_model != DEFAULT_OLLAMA_MODEL:
                 listed = subprocess.run(
                     ["ollama", "list"],
                     capture_output=True,
@@ -201,11 +246,35 @@ class LingalaVoiceServer:
                     check=False,
                 )
                 if target_model not in (listed.stdout or ""):
-                    logger.info("Téléchargement initial du modèle Ollama %s dans %s...", target_model, STORAGE_MOUNT)
-                    subprocess.run(["ollama", "pull", target_model], env=ollama_env, check=False)
-                    self._commit_volume()
+                    logger.info(
+                        "Téléchargement du modèle Ollama personnalisé %s dans %s...",
+                        target_model,
+                        OLLAMA_MODELS_DIR,
+                    )
+                    pull_res = subprocess.run(
+                        ["ollama", "pull", target_model],
+                        capture_output=True,
+                        text=True,
+                        env=ollama_env,
+                        check=False,
+                    )
+                    if pull_res.returncode != 0:
+                        logger.error(
+                            "Échec ollama pull %s (rc=%s) : %s",
+                            target_model,
+                            pull_res.returncode,
+                            (pull_res.stderr or pull_res.stdout or "").strip()[-1000:],
+                        )
         else:
-            logger.warning("Ollama n'a pas répondu dans le délai initial de 30 s.")
+            try:
+                self._ollama_log.flush()
+            except OSError:
+                pass
+            logger.error(
+                "Ollama indisponible après démarrage (rc=%s). Extrait /tmp/ollama.log :\n%s",
+                self._ollama_proc.poll(),
+                _read_ollama_log_tail() or "(vide)",
+            )
 
         from backend.app import create_app
 
@@ -215,7 +284,8 @@ class LingalaVoiceServer:
             audio_out_dir=local_root / "outputs" / "api",
             contributions_dir=local_root / "contributions" / "audio",
             persist_backup_dir=STORAGE_MOUNT,
-            warmup_on_start=True,
+            warmup_on_start=False,
+            async_warmup_on_start=True,
             on_persist_sync=self._commit_volume,
         )
 
@@ -226,13 +296,26 @@ class LingalaVoiceServer:
     @modal.exit()
     def shutdown(self) -> None:
         proc = getattr(self, "_ollama_proc", None)
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
         log_fh = getattr(self, "_ollama_log", None)
+        if proc is not None:
+            rc = proc.poll()
+            if rc is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            elif rc != 0:
+                if log_fh is not None:
+                    try:
+                        log_fh.flush()
+                    except OSError:
+                        pass
+                logger.error(
+                    "Ollama s'est arrêté prématurément (rc=%s). Extrait /tmp/ollama.log :\n%s",
+                    rc,
+                    _read_ollama_log_tail() or "(vide)",
+                )
         if log_fh is not None:
             try:
                 log_fh.close()
@@ -245,11 +328,11 @@ class LingalaVoiceServer:
 @app.local_entrypoint()
 def info() -> None:
     """Affiche les commandes d'upload des modèles vers le Volume Modal et de déploiement."""
-    print(f"=== DeepAtomize · Modal Serverless T4 ({APP_NAME}) ===")
+    print(f"=== DeepAtomize · Modal Serverless T4 · 2 CPU · 6 Go RAM · scaledown 60s ({APP_NAME}) ===")
     print(f"1) Créer / remplir le Volume '{VOLUME_NAME}' (3 modèles open-source) :")
     print(f"   modal volume put {VOLUME_NAME} models/sunflowers-ct2-int8 /models/sunflowers-ct2-int8")
     print(f"   modal volume put {VOLUME_NAME} models/nllb-ft-v1-ct2-int8 /models/nllb-ft-v1-ct2-int8")
     print(f"   modal volume put {VOLUME_NAME} models/simba-tts-lin-onnx /models/simba-tts-lin-onnx")
     print("   (ou exécuter : bash scripts/modal_upload_models.sh)")
-    print("2) Déployer le microservice GPU T4 scale-to-zero :")
+    print("2) Déployer le microservice GPU T4 scale-to-zero (coût minimal strict) :")
     print("   modal deploy modal_app.py")
